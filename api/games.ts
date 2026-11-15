@@ -68,8 +68,27 @@ async function getIGDBToken(): Promise<string | null> {
   }
 }
 
+function decodeHtmlEntities(str: string): string {
+  if (!str) return '';
+  return str
+    .replace(/<[^>]*>?/gm, '')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&nbsp;/g, ' ')
+    .trim();
+}
+
 function formatIGDBGame(game: any) {
-  let steamId = game.external_games?.find((eg: any) => eg.category === 1 || eg.category === '1')?.uid;
+  let steamId = game.external_games?.find(
+    (eg: any) =>
+      eg.category === 1 ||
+      eg.category === '1' ||
+      eg.external_game_source === 1 ||
+      eg.external_game_source === '1'
+  )?.uid;
   if (!steamId && Array.isArray(game.websites)) {
     const steamWebsite = game.websites.find(
       (w: any) => w.category === 13 || (w.url && w.url.includes('store.steampowered.com/app/'))
@@ -118,6 +137,7 @@ async function fetchSteamAppDetails(appIdStr: string) {
         const game = data[appIdStr].data;
         const img = game.header_image || `https://cdn.cloudflare.steamstatic.com/steam/apps/${appIdStr}/header.jpg`;
         const appIdNum = parseInt(appIdStr, 10);
+        const cleanSummary = decodeHtmlEntities(game.short_description || game.about_the_game || '');
         return {
           id: appIdStr,
           title: game.name,
@@ -126,7 +146,7 @@ async function fetchSteamAppDetails(appIdStr: string) {
           image: img,
           game_image: img,
           cover: { url: img },
-          summary: game.short_description || game.about_the_game || '',
+          summary: cleanSummary,
           steam_appid: appIdNum,
           steamAppId: appIdNum
         };
@@ -320,6 +340,14 @@ export default async function handler(req: any, res: any) {
   let igdbIdStr = String(igdbId).trim();
   let steamAppIdStr = String(steamAppId).trim();
 
+  // If steamAppId contains a Steam store link, extract the App ID
+  if (steamAppIdStr.includes('store.steampowered.com/app/')) {
+    const urlMatch = steamAppIdStr.match(/\/app\/(\d+)/);
+    if (urlMatch && urlMatch[1]) {
+      steamAppIdStr = urlMatch[1];
+    }
+  }
+
   // If query contains a Steam store link, extract the App ID
   if (queryStr.includes('store.steampowered.com/app/')) {
     const urlMatch = queryStr.match(/\/app\/(\d+)/);
@@ -338,26 +366,94 @@ export default async function handler(req: any, res: any) {
 
     // 1. Explicit Steam App ID Direct Lookup
     if (steamAppIdStr && /^\d+$/.test(steamAppIdStr)) {
+      const appIdNum = parseInt(steamAppIdStr, 10);
       const steamGame = await fetchSteamAppDetails(steamAppIdStr);
-      if (steamGame) {
-        // Also check if IGDB has richer cover art/metadata for this Steam App ID
-        if (clientId && token) {
+      const isSteamTitleReal = Boolean(steamGame && !steamGame.title.startsWith('Steam App '));
+
+      // Optionally look up exact verified match in IGDB (must match uid AND Steam category on the same entry)
+      if (clientId && token) {
+        try {
+          const igdbGames = await queryIGDB(
+            clientId,
+            token,
+            `where external_games.uid = "${steamAppIdStr}" & external_games.category = 1; fields name, cover.url, summary, category, external_games.category, external_games.external_game_source, external_games.uid, websites.url, websites.category; limit 5;`
+          );
+
+          const exactIgdbMatch = igdbGames.find((g: any) =>
+            (Array.isArray(g.external_games) &&
+              g.external_games.some(
+                (eg: any) =>
+                  String(eg.uid || '').trim() === steamAppIdStr &&
+                  (Number(eg.category) === 1 || Number(eg.external_game_source) === 1)
+              )) ||
+            (Array.isArray(g.websites) &&
+              g.websites.some(
+                (w: any) => typeof w.url === 'string' && new RegExp(`/app/${steamAppIdStr}(?:\\D|$)`).test(w.url)
+              ))
+          );
+
+          if (exactIgdbMatch) {
+            const formatted = formatIGDBGame(exactIgdbMatch);
+            formatted.steam_appid = appIdNum;
+            formatted.steamAppId = appIdNum;
+
+            if (isSteamTitleReal && steamGame) {
+              // Keep canonical Steam title & summary when Steam Store returned the game,
+              // using IGDB's cover art only if Steam and IGDB refer to the same game
+              return res.status(200).json([
+                {
+                  ...steamGame,
+                  image: formatted.image || steamGame.image,
+                  game_image: formatted.game_image || steamGame.game_image,
+                  cover: formatted.cover || steamGame.cover,
+                  summary: steamGame.summary || formatted.summary
+                }
+              ]);
+            }
+
+            return res.status(200).json([formatted]);
+          }
+        } catch (e) {
+          // fallback to steamGame
+        }
+      }
+
+      // If Steam Store didn't return a title, check local Supabase games table before returning fallback
+      if (!isSteamTitleReal) {
+        const supabase = getSupabase();
+        if (supabase) {
           try {
-            const igdbGames = await queryIGDB(
-              clientId,
-              token,
-              `where external_games.uid = "${steamAppIdStr}" | external_games.category = 1; fields name, cover.url, summary, category, external_games.category, external_games.uid, websites.url, websites.category; limit 1;`
-            );
-            if (igdbGames.length > 0) {
-              const formatted = formatIGDBGame(igdbGames[0]);
-              formatted.steam_appid = parseInt(steamAppIdStr, 10);
-              formatted.steamAppId = parseInt(steamAppIdStr, 10);
-              return res.status(200).json([formatted]);
+            const { data: dbGame } = await supabase
+              .from('games')
+              .select('*')
+              .eq('steam_appid', appIdNum)
+              .limit(1)
+              .maybeSingle();
+
+            if (dbGame && dbGame.title) {
+              const img = dbGame.image_url || `https://cdn.cloudflare.steamstatic.com/steam/apps/${steamAppIdStr}/header.jpg`;
+              return res.status(200).json([
+                {
+                  id: String(dbGame.id),
+                  title: dbGame.title,
+                  name: dbGame.title,
+                  game_name: dbGame.title,
+                  image: img,
+                  game_image: img,
+                  cover: { url: img },
+                  summary: '',
+                  steam_appid: appIdNum,
+                  steamAppId: appIdNum
+                }
+              ]);
             }
           } catch (e) {
             // fallback to steamGame
           }
         }
+      }
+
+      if (steamGame) {
         return res.status(200).json([steamGame]);
       }
     }

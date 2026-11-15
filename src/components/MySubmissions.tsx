@@ -484,7 +484,29 @@ export default function MySubmissions() {
 
         // Client-side Supabase fallback search
         const term = gameSearch.trim();
-        if (term && isSupabaseConfigured && supabase) {
+        const steamIdTerm = steamAppIdSearch.trim();
+        if (steamIdTerm && isSupabaseConfigured && supabase) {
+          try {
+            const { data: dbGames } = await supabase
+              .from('games')
+              .select('*')
+              .eq('steam_appid', parseInt(steamIdTerm, 10))
+              .limit(5);
+
+            if (dbGames && dbGames.length > 0) {
+              setSearchResults(dbGames.map((g: any) => ({
+                id: g.id,
+                title: g.title,
+                image: g.image_url || `https://cdn.cloudflare.steamstatic.com/steam/apps/${steamIdTerm}/header.jpg`,
+                summary: g.summary || "Existing game in system.",
+                steam_appid: g.steam_appid
+              })));
+              return;
+            }
+          } catch (e) {
+            console.warn('Supabase fallback steamAppId search failed:', e);
+          }
+        } else if (term && isSupabaseConfigured && supabase) {
           try {
             const { data: dbGames } = await supabase
               .from('games')
@@ -892,7 +914,9 @@ export default function MySubmissions() {
                           className={cn("w-full text-center dark:bg-white/5 bg-slate-50 border dark:border-white/5 border-slate-200 rounded-xl py-4 px-4 focus:outline-none transition-all font-sans text-sm dark:text-white text-slate-900", `focus:${theme.border}/50`)}
                           value={steamAppIdSearch}
                           onChange={(e) => {
-                            const val = e.target.value.replace(/\D/g, '');
+                            const raw = e.target.value;
+                            const urlMatch = raw.match(/\/app\/(\d+)/);
+                            const val = urlMatch ? urlMatch[1] : raw.replace(/\D/g, '');
                             setSteamAppIdSearch(val);
                             if (val.trim()) {
                               setGameSearch('');
@@ -963,9 +987,9 @@ export default function MySubmissions() {
                     </div>
                   )}
 
-                  {!searching && gameSearch.trim() && searchResults.length === 0 && (
+                  {!searching && (gameSearch.trim() || steamAppIdSearch.trim() || igdbIdSearch.trim()) && searchResults.length === 0 && (
                     <div className="text-center py-8 opacity-30 text-sm italic">
-                      No games found matching "{gameSearch}"
+                      No games found matching "{steamAppIdSearch.trim() || igdbIdSearch.trim() || gameSearch.trim()}"
                     </div>
                   )}
                 </div>
