@@ -1,7 +1,7 @@
 import React from 'react';
 import { UserProfile, Team, TEAM_COLORS } from '@/types';
 import { useAuth } from '@/components/AuthProvider';
-import { Search, Settings, Shield, Clock, CheckCircle, CheckCircle2, XCircle, ExternalLink, Plus, ChevronDown, Trophy, Database, Copy, Check, Download, Trash2, History, ShieldCheck, Camera, Grid, Users, CheckSquare, Calendar, Filter, RotateCcw, AlertTriangle, Gift } from 'lucide-react';
+import { Search, Settings, Shield, Clock, CheckCircle, CheckCircle2, XCircle, ExternalLink, Plus, ChevronDown, Trophy, Database, Copy, Check, Download, Trash2, History, ShieldCheck, Camera, Grid, Users, CheckSquare, Calendar, Filter, RotateCcw, AlertTriangle, Gift, Pencil, X } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { supabase, isSupabaseConfigured, buildProfileOrFilter } from '@/lib/supabase';
 import AdminSteamgifts from '@/components/AdminSteamgifts';
@@ -12,6 +12,9 @@ export interface SubmissionNotesMeta {
   userNotes: string;
   adminName?: string;
   adminId?: string;
+  adminEditNote?: string;
+  adminEditedBy?: string;
+  adminEditedAt?: string;
 }
 
 export function parseNotesMeta(notes: string): SubmissionNotesMeta {
@@ -30,7 +33,10 @@ export function parseNotesMeta(notes: string): SubmissionNotesMeta {
             level: meta.level,
             userNotes,
             adminName: meta.adminName,
-            adminId: meta.adminId
+            adminId: meta.adminId,
+            adminEditNote: typeof meta.adminEditNote === 'string' ? meta.adminEditNote : undefined,
+            adminEditedBy: typeof meta.adminEditedBy === 'string' ? meta.adminEditedBy : undefined,
+            adminEditedAt: typeof meta.adminEditedAt === 'string' ? meta.adminEditedAt : undefined
           };
         } catch (e) {
           // Fallback
@@ -45,9 +51,33 @@ export function parseNotesMeta(notes: string): SubmissionNotesMeta {
   };
 }
 
-export function serializeNotesMeta(hasNoAchievements: boolean, level: number | undefined, userNotes: string): string {
+export function serializeNotesMeta(
+  hasNoAchievements: boolean,
+  level: number | undefined,
+  userNotes: string,
+  extraMeta?: {
+    adminName?: string;
+    adminId?: string;
+    adminEditNote?: string;
+    adminEditedBy?: string;
+    adminEditedAt?: string;
+  }
+): string {
+  const cleanEditNote = typeof extraMeta?.adminEditNote === 'string' ? extraMeta.adminEditNote.trim() : '';
+  const metaObj: Record<string, any> = {};
   if (hasNoAchievements) {
-    return `__META_START__${JSON.stringify({ hasNoAchievements, level })}__META_END__${userNotes}`;
+    metaObj.hasNoAchievements = true;
+    if (level !== undefined) metaObj.level = level;
+  }
+  if (extraMeta?.adminName) metaObj.adminName = extraMeta.adminName;
+  if (extraMeta?.adminId) metaObj.adminId = extraMeta.adminId;
+  if (cleanEditNote) {
+    metaObj.adminEditNote = cleanEditNote;
+    if (extraMeta?.adminEditedBy) metaObj.adminEditedBy = extraMeta.adminEditedBy;
+    if (extraMeta?.adminEditedAt) metaObj.adminEditedAt = extraMeta.adminEditedAt;
+  }
+  if (Object.keys(metaObj).length > 0) {
+    return `__META_START__${JSON.stringify(metaObj)}__META_END__${userNotes}`;
   }
   return userNotes;
 }
@@ -176,6 +206,28 @@ export default function AdminPanel({ onViewProfile, activeAdminTab }: { onViewPr
     status: 'verified' | 'rejected';
     rejectionReason?: string;
   } | null>(null);
+
+  // Admin Edit Submission Modal State
+  const [editingSub, setEditingSub] = React.useState<any | null>(null);
+  const [editForm, setEditForm] = React.useState<{
+    completion_status: 'unfinished' | 'beaten' | 'completed' | 'abandoned';
+    beaten_previous: 'yes' | 'no';
+    hasNoAchievements: boolean;
+    level: number;
+    platform: string;
+    achievements_before: string;
+    achievements_during: string;
+    hours_before: string;
+    hours_during: string;
+    multiplier: number;
+    points: string;
+    status: 'pending' | 'verified' | 'rejected';
+    rejectionReason: string;
+    userNotes: string;
+    adminEditNote: string;
+  } | null>(null);
+  const [savingEdit, setSavingEdit] = React.useState(false);
+  const [editError, setEditError] = React.useState<string | null>(null);
 
   const getAdminHeaders = React.useCallback(async (extraHeaders?: Record<string, string>) => {
     let cachedParsed: any = null;
@@ -1265,7 +1317,13 @@ export default function AdminPanel({ onViewProfile, activeAdminTab }: { onViewPr
       const meta = parseNotesMeta(sub?.notes || '');
       let updatedNotes = sub?.notes || '';
       if (meta.hasNoAchievements) {
-        updatedNotes = serializeNotesMeta(true, selectedLevel, meta.userNotes);
+        updatedNotes = serializeNotesMeta(true, selectedLevel, meta.userNotes, {
+          adminName: meta.adminName,
+          adminId: meta.adminId,
+          adminEditNote: meta.adminEditNote,
+          adminEditedBy: meta.adminEditedBy,
+          adminEditedAt: meta.adminEditedAt
+        });
       }
 
       const currentAdminId = currentUser?.steamId || currentUser?.uid || currentUser?.id || currentUser?.discordId || '';
@@ -1335,6 +1393,233 @@ export default function AdminPanel({ onViewProfile, activeAdminTab }: { onViewPr
       alert(`Failed to update submission: ${err?.message || 'Network error'}`);
     } finally {
       setUpdating(null);
+    }
+  };
+
+  const computeEditedScore = (
+    form: {
+      completion_status: 'unfinished' | 'beaten' | 'completed' | 'abandoned';
+      beaten_previous: 'yes' | 'no';
+      hasNoAchievements: boolean;
+      level: number;
+      achievements_during: string;
+      hours_before: string;
+      hours_during: string;
+    },
+    sub?: any
+  ) => {
+    const hBefore = Math.max(0, parseFloat(form.hours_before) || 0);
+    const hDuring = Math.max(0, parseFloat(form.hours_during) || 0);
+    const adjustedHours = Math.max(0, hDuring - hBefore);
+
+    let mult = 1.0;
+    if (adjustedHours < 8) mult = 1.0;
+    else if (adjustedHours < 15) mult = 2.0;
+    else if (adjustedHours < 25) mult = 3.0;
+    else mult = 4.0;
+
+    if (
+      sub?.game_name === 'Screenshot Points' ||
+      sub?.game_name === 'Bingo Points' ||
+      sub?.game_name === 'Team Award' ||
+      sub?.platform === 'System'
+    ) {
+      return { multiplier: mult, adjustedHours, points: Number(sub?.points || 0) };
+    }
+
+    const isBeatenPrev = form.beaten_previous === 'yes';
+    const effectiveStatus =
+      form.completion_status === 'beaten' && isBeatenPrev
+        ? 'unfinished'
+        : form.completion_status;
+
+    if (form.hasNoAchievements) {
+      const pts = calculateNonAchievementPoints(form.level, adjustedHours, effectiveStatus);
+      return { multiplier: mult, adjustedHours, points: pts };
+    }
+
+    const achs = Math.max(0, parseInt(form.achievements_during, 10) || 0);
+    let bonus = 0;
+    if (effectiveStatus === 'completed') bonus = 30;
+    else if (effectiveStatus === 'beaten') bonus = 15;
+
+    return {
+      multiplier: mult,
+      adjustedHours,
+      points: Math.round(achs * mult) + bonus
+    };
+  };
+
+  const openEditSubmissionModal = (sub: any) => {
+    const meta = parseNotesMeta(sub.notes || '');
+    const initialForm = {
+      completion_status: (['unfinished', 'beaten', 'completed', 'abandoned'].includes(sub.completion_status)
+        ? sub.completion_status
+        : 'unfinished') as 'unfinished' | 'beaten' | 'completed' | 'abandoned',
+      beaten_previous: (sub.beaten_previous === 'yes' ? 'yes' : 'no') as 'yes' | 'no',
+      hasNoAchievements: meta.hasNoAchievements,
+      level: meta.level !== undefined ? meta.level : 2,
+      platform: sub.platform || 'Steam',
+      achievements_before: String(Number(sub.achievements_before || 0)),
+      achievements_during: String(Number(sub.achievements_during || 0)),
+      hours_before: String(Number(sub.hours_before || 0)),
+      hours_during: String(Number(sub.hours_during || 0)),
+      multiplier: Number(sub.multiplier || 1.0),
+      points: String(
+        sub.status === 'verified' && sub.points !== undefined && sub.points !== null
+          ? Number(sub.points)
+          : getSubmissionPreviewInfo(sub).points
+      ),
+      status: (['pending', 'verified', 'rejected'].includes(sub.status)
+        ? sub.status
+        : 'pending') as 'pending' | 'verified' | 'rejected',
+      rejectionReason: sub.rejection_reason || '',
+      userNotes: meta.userNotes || '',
+      adminEditNote: meta.adminEditNote || ''
+    };
+    const score = computeEditedScore(initialForm, sub);
+    initialForm.multiplier = score.multiplier;
+    setEditingSub(sub);
+    setEditForm(initialForm);
+    setEditError(null);
+    setReviewingId(null);
+  };
+
+  const updateEditForm = (
+    patch: Partial<NonNullable<typeof editForm>>,
+    recalcPoints = true
+  ) => {
+    setEditForm(prev => {
+      if (!prev) return prev;
+      const next = { ...prev, ...patch };
+      if (recalcPoints) {
+        const score = computeEditedScore(next, editingSub);
+        next.multiplier = score.multiplier;
+        next.points = String(score.points);
+      }
+      return next;
+    });
+  };
+
+  const buildEditChangeSummary = () => {
+    if (!editingSub || !editForm) return '';
+    const origMeta = parseNotesMeta(editingSub.notes || '');
+    const changes: string[] = [];
+
+    const origComp = editingSub.completion_status || 'unfinished';
+    if (editForm.completion_status !== origComp) {
+      changes.push(`Completion status: ${origComp} → ${editForm.completion_status}`);
+    }
+    const origPrev = editingSub.beaten_previous === 'yes' ? 'yes' : 'no';
+    if (editForm.beaten_previous !== origPrev) {
+      changes.push(`Previously beaten: ${origPrev} → ${editForm.beaten_previous}`);
+    }
+    if (editForm.hasNoAchievements !== origMeta.hasNoAchievements) {
+      changes.push(`No Achievements: ${origMeta.hasNoAchievements ? 'Yes' : 'No'} → ${editForm.hasNoAchievements ? 'Yes' : 'No'}`);
+    } else if (editForm.hasNoAchievements && editForm.level !== (origMeta.level ?? 2)) {
+      changes.push(`Award level: Level ${origMeta.level ?? 2} → Level ${editForm.level}`);
+    }
+    if ((editForm.platform || 'Steam') !== (editingSub.platform || 'Steam')) {
+      changes.push(`Platform: ${editingSub.platform || 'Steam'} → ${editForm.platform}`);
+    }
+    if (Number(editForm.achievements_before) !== Number(editingSub.achievements_before || 0)) {
+      changes.push(`Ach before: ${Number(editingSub.achievements_before || 0)} → ${Number(editForm.achievements_before) || 0}`);
+    }
+    if (Number(editForm.achievements_during) !== Number(editingSub.achievements_during || 0)) {
+      changes.push(`Ach earned: ${Number(editingSub.achievements_during || 0)} → ${Number(editForm.achievements_during) || 0}`);
+    }
+    if (Number(editForm.hours_before) !== Number(editingSub.hours_before || 0)) {
+      changes.push(`Hours before: ${Number(editingSub.hours_before || 0)}h → ${Number(editForm.hours_before) || 0}h`);
+    }
+    if (Number(editForm.hours_during) !== Number(editingSub.hours_during || 0)) {
+      changes.push(`Total hours: ${Number(editingSub.hours_during || 0)}h → ${Number(editForm.hours_during) || 0}h`);
+    }
+    if (editForm.status !== (editingSub.status || 'pending')) {
+      changes.push(`Status: ${editingSub.status || 'pending'} → ${editForm.status}`);
+    }
+
+    return changes.join('; ');
+  };
+
+  const handleSaveAdminEdit = async (overrideStatus?: 'pending' | 'verified' | 'rejected') => {
+    if (!editingSub || !editForm) return;
+    setSavingEdit(true);
+    setEditError(null);
+
+    try {
+      const targetStatus = overrideStatus || editForm.status;
+      const finalPts = Math.max(0, Math.round(parseFloat(editForm.points) || 0));
+      const currentAdminId = currentUser?.steamId || currentUser?.uid || currentUser?.id || currentUser?.discordId || '';
+      const headers = await getAdminHeaders();
+
+      const res = await fetch('/api/admin/edit-submission', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          submissionId: editingSub.id,
+          completion_status: editForm.completion_status,
+          beaten_previous: editForm.beaten_previous,
+          hasNoAchievements: editForm.hasNoAchievements,
+          level: editForm.hasNoAchievements ? editForm.level : undefined,
+          platform: editForm.platform,
+          achievements_before: Math.max(0, parseInt(editForm.achievements_before, 10) || 0),
+          achievements_during: Math.max(0, parseInt(editForm.achievements_during, 10) || 0),
+          hours_before: Math.max(0, parseFloat(editForm.hours_before) || 0),
+          hours_during: Math.max(0, parseFloat(editForm.hours_during) || 0),
+          multiplier: editForm.multiplier,
+          points: finalPts,
+          status: targetStatus,
+          rejectionReason: targetStatus === 'rejected' ? editForm.rejectionReason : '',
+          userNotes: editForm.userNotes,
+          adminEditNote: editForm.adminEditNote,
+          adminId: currentAdminId,
+          userId: currentAdminId
+        })
+      });
+
+      if (!res.ok) {
+        let errorMsg = `Server returned error (${res.status})`;
+        try {
+          const rawText = await res.text();
+          try {
+            const parsed = JSON.parse(rawText);
+            errorMsg = parsed.error || errorMsg;
+          } catch {
+            if (rawText) errorMsg = rawText.slice(0, 150);
+          }
+        } catch {}
+        setEditError(errorMsg);
+        return;
+      }
+
+      const data = await res.json();
+      const updated = data.submission || {};
+
+      setSubmissions(prev => prev.map(s => s.id === editingSub.id ? {
+        ...s,
+        ...updated,
+        // Preserve enriched UI fields returned by GET /api/admin/submissions
+        user_name: s.user_name,
+        user_avatar: s.user_avatar,
+        userTeam: s.userTeam,
+        steam_appid: s.steam_appid,
+        totalAchievements: s.totalAchievements,
+        total_achievements: s.total_achievements,
+        hltb_main: s.hltb_main,
+        hltb_extras: s.hltb_extras,
+        hltb_completionist: s.hltb_completionist
+      } : s));
+
+      setEditingSub(null);
+      setEditForm(null);
+      await fetchUsers();
+      await fetchTeamAdjustments();
+      window.dispatchEvent(new CustomEvent('leaderboard-updated'));
+    } catch (err: any) {
+      console.error('Admin edit submission error:', err);
+      setEditError(err?.message || 'Network error while saving submission');
+    } finally {
+      setSavingEdit(false);
     }
   };
 
@@ -2809,6 +3094,25 @@ export default function AdminPanel({ onViewProfile, activeAdminTab }: { onViewPr
                               </div>
                             </div>
                           )}
+                          {meta.adminEditNote && (
+                            <div className="p-2.5 md:p-3 rounded-lg md:rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs dark:text-amber-200 text-amber-900 select-text">
+                              <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                                <span className="text-[10px] font-black uppercase tracking-wider text-amber-500 dark:text-amber-400 flex items-center gap-1">
+                                  <Pencil size={11} />
+                                  Admin Edit Note
+                                  {meta.adminEditedBy ? ` • ${meta.adminEditedBy}` : ''}
+                                </span>
+                                {meta.adminEditedAt && (
+                                  <span className="text-[10px] opacity-60 font-mono">
+                                    {new Date(meta.adminEditedAt).toLocaleString()}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="break-words whitespace-pre-wrap leading-relaxed">
+                                {meta.adminEditNote}
+                              </p>
+                            </div>
+                          )}
                         </div>
                       );
                     })()}
@@ -2873,6 +3177,15 @@ export default function AdminPanel({ onViewProfile, activeAdminTab }: { onViewPr
                             🏆 Achievements Page
                           </a>
                         )}
+                        <button
+                          type="button"
+                          onClick={() => openEditSubmissionModal(sub)}
+                          className="flex-1 sm:flex-none bg-amber-500/10 hover:bg-amber-500/20 text-amber-500 dark:text-amber-400 px-3 md:px-4 py-2 rounded-lg md:rounded-xl font-bold text-[10px] md:text-xs transition-all border border-amber-500/25 shrink-0 flex items-center justify-center gap-1.5"
+                          title="Edit submission details, completion status, no-achievements flag, and add an admin note"
+                        >
+                          <Pencil size={13} />
+                          <span>Edit</span>
+                        </button>
                         <button 
                           onClick={() => {
                             setReviewingId(sub.id);
@@ -4615,6 +4928,358 @@ CREATE POLICY "Allow public read access" ON public.user_event_teams
             >
               Acknowledge
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Admin Edit Submission Modal */}
+      {editingSub && editForm && (
+        <div
+          className="fixed inset-0 bg-black/80 backdrop-blur-md z-50 flex items-center justify-center p-4 animate-in fade-in duration-150"
+          onClick={() => !savingEdit && setEditingSub(null)}
+        >
+          <div
+            className="border border-black/10 dark:border-white/10 rounded-3xl p-5 md:p-7 max-w-2xl w-full max-h-[92vh] overflow-y-auto shadow-2xl dark:bg-[#141414] bg-white animate-in zoom-in-95 duration-150 space-y-5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header */}
+            <div className="flex items-start justify-between gap-4 border-b border-black/10 dark:border-white/10 pb-4">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="p-2 rounded-xl bg-amber-500/15 text-amber-500 border border-amber-500/25 shrink-0">
+                    <Pencil size={16} />
+                  </span>
+                  <div className="min-w-0">
+                    <h3 className="text-base md:text-lg font-black dark:text-white text-slate-900 truncate">
+                      Edit Submission: {editingSub.game_name}
+                    </h3>
+                    <p className="text-xs font-bold opacity-60 dark:text-white text-slate-600 truncate">
+                      Submitted by {editingSub.user_name || editingSub.steam_name || editingSub.user_id}
+                    </p>
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <a
+                  href={`https://howlongtobeat.com/?q=${encodeURIComponent(editingSub.game_name || '')}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-purple-500/10 hover:bg-purple-500/20 border border-purple-500/20 text-purple-400 transition-all text-xs font-bold"
+                >
+                  <ExternalLink size={12} />
+                  <span>HLTB</span>
+                </a>
+                <button
+                  type="button"
+                  disabled={savingEdit}
+                  onClick={() => setEditingSub(null)}
+                  className="p-2 rounded-xl dark:bg-white/5 bg-black/5 dark:hover:bg-white/10 hover:bg-black/10 dark:text-white/70 text-slate-600 transition-colors"
+                  aria-label="Close edit modal"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+            </div>
+
+            {editError && (
+              <div className="p-3 rounded-xl bg-red-500/10 border border-red-500/30 text-red-400 text-xs font-bold">
+                {editError}
+              </div>
+            )}
+
+            {/* Status & Progress Row */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="space-y-1.5">
+                <label className="text-[10px] uppercase font-bold tracking-wider opacity-60 dark:text-white text-slate-700 block">
+                  Completion Status
+                </label>
+                <select
+                  value={editForm.completion_status}
+                  onChange={(e) =>
+                    updateEditForm({
+                      completion_status: e.target.value as 'unfinished' | 'beaten' | 'completed' | 'abandoned'
+                    })
+                  }
+                  className="w-full dark:bg-zinc-900 bg-slate-100 border border-black/10 dark:border-white/10 rounded-xl px-3 py-2.5 text-sm font-bold dark:text-white text-slate-900 focus:outline-none focus:border-amber-500"
+                >
+                  <option value="unfinished">Unfinished (+0 pts)</option>
+                  <option value="beaten">Beaten (+15 pts)</option>
+                  <option value="completed">Completed / 100% (+30 pts)</option>
+                  <option value="abandoned">Abandoned (+0 pts)</option>
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-[10px] uppercase font-bold tracking-wider opacity-60 dark:text-white text-slate-700 block">
+                  Previously Beaten?
+                </label>
+                <select
+                  value={editForm.beaten_previous}
+                  onChange={(e) =>
+                    updateEditForm({ beaten_previous: e.target.value as 'yes' | 'no' })
+                  }
+                  className="w-full dark:bg-zinc-900 bg-slate-100 border border-black/10 dark:border-white/10 rounded-xl px-3 py-2.5 text-sm font-bold dark:text-white text-slate-900 focus:outline-none focus:border-amber-500"
+                >
+                  <option value="no">No (First Time)</option>
+                  <option value="yes">Yes (Previously Beaten)</option>
+                </select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-[10px] uppercase font-bold tracking-wider opacity-60 dark:text-white text-slate-700 block">
+                  Platform
+                </label>
+                <select
+                  value={editForm.platform}
+                  onChange={(e) => updateEditForm({ platform: e.target.value }, false)}
+                  className="w-full dark:bg-zinc-900 bg-slate-100 border border-black/10 dark:border-white/10 rounded-xl px-3 py-2.5 text-sm font-bold dark:text-white text-slate-900 focus:outline-none focus:border-amber-500"
+                >
+                  {['Steam', 'Epic Games', 'Nintendo', 'Xbox', 'PlayStation', 'GoG', 'Others'].map((p) => (
+                    <option key={p} value={p}>{p}</option>
+                  ))}
+                  {!['Steam', 'Epic Games', 'Nintendo', 'Xbox', 'PlayStation', 'GoG', 'Others'].includes(editForm.platform) && (
+                    <option value={editForm.platform}>{editForm.platform}</option>
+                  )}
+                </select>
+              </div>
+            </div>
+
+            {/* No Achievements Toggle */}
+            <div className="p-4 rounded-2xl dark:bg-purple-500/10 bg-purple-50 border border-purple-500/25 space-y-3">
+              <label className="flex items-start gap-3 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={editForm.hasNoAchievements}
+                  onChange={(e) => updateEditForm({ hasNoAchievements: e.target.checked })}
+                  className="mt-0.5 w-4 h-4 rounded accent-purple-500 cursor-pointer shrink-0"
+                />
+                <div className="flex-1 min-w-0">
+                  <span className="text-sm font-black dark:text-purple-300 text-purple-900 block">
+                    No Achievements / Non-Achievement Game
+                  </span>
+                  <span className="text-xs opacity-75 dark:text-purple-200/80 text-purple-800 block mt-0.5">
+                    Uncheck this if the game actually has achievements and was marked incorrectly by the user.
+                  </span>
+                </div>
+              </label>
+
+              {editForm.hasNoAchievements && (
+                <div className="pt-1 space-y-1.5">
+                  <label className="text-[10px] uppercase font-bold tracking-wider text-purple-400 block">
+                    Non-Achievement Award Level
+                  </label>
+                  <select
+                    value={editForm.level}
+                    onChange={(e) => updateEditForm({ level: parseInt(e.target.value, 10) })}
+                    className="w-full dark:bg-zinc-900 bg-white border border-purple-500/30 rounded-xl px-3 py-2.5 text-sm font-bold dark:text-white text-slate-900 focus:outline-none focus:border-purple-500"
+                  >
+                    <option value={0}>Level 0 (x0.1 Base)</option>
+                    <option value={1}>Level 1 (x0.4 Base)</option>
+                    <option value={2}>Level 2 (Full Bracketed + Completion Bonus)</option>
+                  </select>
+                </div>
+              )}
+            </div>
+
+            {/* Achievements & Hours Grid */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="space-y-1.5">
+                <label className="text-[10px] uppercase font-bold tracking-wider opacity-60 dark:text-white text-slate-700 block">
+                  Ach Before
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  value={editForm.achievements_before}
+                  onChange={(e) => updateEditForm({ achievements_before: e.target.value }, false)}
+                  className="w-full dark:bg-white/5 bg-slate-100 border border-black/10 dark:border-white/10 rounded-xl px-3 py-2.5 text-sm font-bold dark:text-white text-slate-900 focus:outline-none focus:border-amber-500"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                {(() => {
+                  const unlocked = (parseInt(editForm.achievements_before, 10) || 0) + (parseInt(editForm.achievements_during, 10) || 0);
+                  const total = Number(editingSub.totalAchievements || editingSub.total_achievements || 0);
+                  return (
+                    <label className="text-[10px] uppercase font-bold tracking-wider opacity-60 dark:text-white text-slate-700 block truncate" title={total > 0 ? `Unlocked: ${unlocked}/${total}` : undefined}>
+                      Ach Earned {total > 0 ? `(${unlocked}/${total})` : ''}
+                    </label>
+                  );
+                })()}
+                <input
+                  type="number"
+                  min="0"
+                  value={editForm.achievements_during}
+                  onChange={(e) => updateEditForm({ achievements_during: e.target.value })}
+                  className="w-full dark:bg-white/5 bg-slate-100 border border-black/10 dark:border-white/10 rounded-xl px-3 py-2.5 text-sm font-bold dark:text-white text-slate-900 focus:outline-none focus:border-amber-500"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-[10px] uppercase font-bold tracking-wider opacity-60 dark:text-white text-slate-700 block">
+                  Hours Before
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.1"
+                  value={editForm.hours_before}
+                  onChange={(e) => updateEditForm({ hours_before: e.target.value })}
+                  className="w-full dark:bg-white/5 bg-slate-100 border border-black/10 dark:border-white/10 rounded-xl px-3 py-2.5 text-sm font-bold dark:text-white text-slate-900 focus:outline-none focus:border-amber-500"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-[10px] uppercase font-bold tracking-wider opacity-60 dark:text-white text-slate-700 block">
+                  Total Hours
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  step="0.1"
+                  value={editForm.hours_during}
+                  onChange={(e) => updateEditForm({ hours_during: e.target.value })}
+                  className="w-full dark:bg-white/5 bg-slate-100 border border-black/10 dark:border-white/10 rounded-xl px-3 py-2.5 text-sm font-bold dark:text-white text-slate-900 focus:outline-none focus:border-amber-500"
+                />
+              </div>
+            </div>
+
+            {/* Points & Submission Status Row */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+              <div className="p-3 rounded-xl dark:bg-blue-500/10 bg-blue-50 border border-blue-500/20 flex items-center justify-between">
+                <div>
+                  <span className="text-[9px] uppercase font-bold text-blue-500 dark:text-blue-300 block">
+                    Event Playtime
+                  </span>
+                  <span className="text-sm font-black dark:text-white text-slate-900">
+                    {Math.max(0, (parseFloat(editForm.hours_during) || 0) - (parseFloat(editForm.hours_before) || 0)).toFixed(1)}h
+                  </span>
+                </div>
+                <div className="text-right">
+                  <span className="text-[9px] uppercase font-bold text-blue-500 dark:text-blue-300 block">
+                    Multiplier
+                  </span>
+                  <span className="text-sm font-black text-blue-500 dark:text-blue-400">
+                    {editForm.hasNoAchievements ? 'Bracket' : `${editForm.multiplier}x`}
+                  </span>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <label className="text-[10px] uppercase font-bold tracking-wider opacity-60 dark:text-white text-slate-700">
+                    Final Points
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => updateEditForm({}, true)}
+                    className="text-[10px] font-bold text-blue-500 hover:text-blue-400 underline cursor-pointer"
+                  >
+                    Recalculate
+                  </button>
+                </div>
+                <input
+                  type="number"
+                  min="0"
+                  value={editForm.points}
+                  onChange={(e) => updateEditForm({ points: e.target.value }, false)}
+                  className="w-full dark:bg-white/5 bg-slate-100 border border-black/10 dark:border-white/10 rounded-xl px-3 py-2.5 text-sm font-black dark:text-white text-slate-900 focus:outline-none focus:border-amber-500"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-[10px] uppercase font-bold tracking-wider opacity-60 dark:text-white text-slate-700 block">
+                  Review Status
+                </label>
+                <select
+                  value={editForm.status}
+                  onChange={(e) =>
+                    updateEditForm({ status: e.target.value as 'pending' | 'verified' | 'rejected' }, false)
+                  }
+                  className="w-full dark:bg-zinc-900 bg-slate-100 border border-black/10 dark:border-white/10 rounded-xl px-3 py-2.5 text-sm font-bold dark:text-white text-slate-900 focus:outline-none focus:border-amber-500"
+                >
+                  <option value="pending">Pending</option>
+                  <option value="verified">Verified</option>
+                  <option value="rejected">Rejected</option>
+                </select>
+              </div>
+            </div>
+
+            {editForm.status === 'rejected' && (
+              <div className="space-y-1.5">
+                <label className="text-[10px] uppercase font-bold tracking-wider text-red-400 block">
+                  Rejection Reason
+                </label>
+                <input
+                  type="text"
+                  placeholder="Reason for rejection"
+                  value={editForm.rejectionReason}
+                  onChange={(e) => updateEditForm({ rejectionReason: e.target.value }, false)}
+                  className="w-full dark:bg-white/5 bg-slate-100 border border-red-500/30 rounded-xl px-3 py-2.5 text-sm dark:text-white text-slate-900 focus:outline-none focus:border-red-500"
+                />
+              </div>
+            )}
+
+            {/* Admin Edit Note Section */}
+            <div className="space-y-2 p-4 rounded-2xl bg-amber-500/10 border border-amber-500/25">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-[11px] uppercase font-black tracking-wider text-amber-600 dark:text-amber-400">
+                  Admin Edit Note (What was changed?)
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const summary = buildEditChangeSummary();
+                    if (summary) {
+                      updateEditForm({ adminEditNote: summary }, false);
+                    }
+                  }}
+                  className="text-[10px] font-bold uppercase tracking-wider px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-700 dark:text-amber-300 border border-amber-500/30 transition-colors cursor-pointer"
+                >
+                  Auto-fill summary
+                </button>
+              </div>
+              <textarea
+                rows={3}
+                placeholder="Describe what was fixed (e.g., Changed status from Beaten to Completed; unchecked No Achievements since the game has Steam achievements)."
+                value={editForm.adminEditNote}
+                onChange={(e) => updateEditForm({ adminEditNote: e.target.value }, false)}
+                className="w-full dark:bg-black/40 bg-white border border-amber-500/30 rounded-xl p-3 text-sm dark:text-white text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-amber-500 resize-y"
+              />
+              <p className="text-[11px] opacity-70 dark:text-amber-200/80 text-amber-900">
+                This note will be shown on the submission card so admins and the player know what was corrected.
+              </p>
+            </div>
+
+            {/* Footer Buttons */}
+            <div className="flex flex-col sm:flex-row justify-end gap-2.5 pt-2 border-t border-black/10 dark:border-white/10">
+              <button
+                type="button"
+                disabled={savingEdit}
+                onClick={() => setEditingSub(null)}
+                className="px-4 py-2.5 rounded-xl font-bold text-xs uppercase tracking-wider dark:bg-white/5 bg-black/5 dark:hover:bg-white/10 hover:bg-black/10 dark:text-white text-slate-700 transition-all cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={savingEdit}
+                onClick={() => handleSaveAdminEdit()}
+                className="px-5 py-2.5 rounded-xl font-black text-xs uppercase tracking-wider bg-amber-500 hover:bg-amber-600 text-white shadow-lg shadow-amber-500/20 transition-all disabled:opacity-50 cursor-pointer"
+              >
+                {savingEdit ? 'Saving...' : 'Save Changes'}
+              </button>
+              {editForm.status !== 'verified' && (
+                <button
+                  type="button"
+                  disabled={savingEdit}
+                  onClick={() => handleSaveAdminEdit('verified')}
+                  className="px-5 py-2.5 rounded-xl font-black text-xs uppercase tracking-wider bg-emerald-500 hover:bg-emerald-600 text-white shadow-lg shadow-emerald-500/20 transition-all disabled:opacity-50 cursor-pointer"
+                >
+                  {savingEdit ? 'Saving...' : 'Save & Verify'}
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}

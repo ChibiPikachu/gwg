@@ -58,6 +58,121 @@ async function syncUserPoints(userId: string) {
   }
 }
 
+interface SubmissionNotesMeta {
+  hasNoAchievements: boolean;
+  level?: number;
+  userNotes: string;
+  adminName?: string;
+  adminId?: string;
+  adminEditNote?: string;
+  adminEditedBy?: string;
+  adminEditedAt?: string;
+}
+
+function parseNotesMeta(notes: string): SubmissionNotesMeta {
+  if (notes && typeof notes === 'string') {
+    const trimmed = notes.trim();
+    const startIdx = trimmed.indexOf('__META_START__');
+    if (startIdx !== -1) {
+      const endIdx = trimmed.indexOf('__META_END__', startIdx);
+      if (endIdx !== -1) {
+        try {
+          const jsonStr = trimmed.slice(startIdx + '__META_START__'.length, endIdx);
+          const meta = JSON.parse(jsonStr);
+          const userNotes = (trimmed.slice(0, startIdx) + trimmed.slice(endIdx + '__META_END__'.length)).trim();
+          return {
+            hasNoAchievements: !!meta.hasNoAchievements,
+            level: meta.level,
+            userNotes,
+            adminName: meta.adminName,
+            adminId: meta.adminId,
+            adminEditNote: typeof meta.adminEditNote === 'string' ? meta.adminEditNote : undefined,
+            adminEditedBy: typeof meta.adminEditedBy === 'string' ? meta.adminEditedBy : undefined,
+            adminEditedAt: typeof meta.adminEditedAt === 'string' ? meta.adminEditedAt : undefined
+          };
+        } catch {
+          // fallback
+        }
+      }
+    }
+  }
+  return { hasNoAchievements: false, level: undefined, userNotes: notes || '' };
+}
+
+function serializeNotesMeta(
+  hasNoAchievements: boolean,
+  level: number | undefined,
+  userNotes: string,
+  adminName?: string,
+  adminId?: string,
+  adminEditNote?: string,
+  adminEditedBy?: string,
+  adminEditedAt?: string
+): string {
+  const cleanEditNote = typeof adminEditNote === 'string' ? adminEditNote.trim() : '';
+  const metaObj: Record<string, any> = {};
+  if (hasNoAchievements) {
+    metaObj.hasNoAchievements = true;
+    if (level !== undefined) metaObj.level = level;
+  }
+  if (adminName) metaObj.adminName = adminName;
+  if (adminId) metaObj.adminId = adminId;
+  if (cleanEditNote) {
+    metaObj.adminEditNote = cleanEditNote;
+    if (adminEditedBy) metaObj.adminEditedBy = adminEditedBy;
+    if (adminEditedAt) metaObj.adminEditedAt = adminEditedAt;
+  }
+  if (Object.keys(metaObj).length > 0) {
+    return `__META_START__${JSON.stringify(metaObj)}__META_END__${userNotes}`;
+  }
+  return userNotes;
+}
+
+async function resolveAdminProfile(req: VercelRequest) {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const token = authHeader.slice(7).trim();
+    if (token) {
+      try {
+        const { data: authData } = await supabase.auth.getUser(token);
+        if (authData?.user?.id) {
+          const { data: profile } = await supabase
+            .from('profiles')
+            .select('id, steamid, steam_name, discord_name, role')
+            .or(buildProfileOrFilter(authData.user.id))
+            .maybeSingle();
+          if (profile && ['admin', 'admins', 'owner'].includes(String(profile.role || '').toLowerCase())) {
+            return profile;
+          }
+        }
+      } catch {
+        // continue to header/body lookup
+      }
+    }
+  }
+
+  const candidateIds = [
+    req.headers['x-admin-id'],
+    req.headers['x-user-id'],
+    req.headers['x-steam-id'],
+    req.headers['x-discord-id'],
+    req.body?.adminId,
+    req.body?.userId
+  ].filter(v => Boolean(v && String(v).trim() && String(v).trim() !== 'null' && String(v).trim() !== 'undefined'));
+
+  for (const cid of candidateIds) {
+    const { data: profile } = await supabase
+      .from('profiles')
+      .select('id, steamid, steam_name, discord_name, role')
+      .or(buildProfileOrFilter(String(cid).trim()))
+      .maybeSingle();
+    if (profile && ['admin', 'admins', 'owner'].includes(String(profile.role || '').toLowerCase())) {
+      return profile;
+    }
+  }
+  return null;
+}
+
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   // CORS Headers
   res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -77,6 +192,153 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   const id = Array.isArray(rawId) ? rawId[0] : rawId;
 
   try {
+    // 0. Edit Submission: POST /api/admin/edit-submission
+    if (path.includes('edit-submission') && req.method === 'POST') {
+      const adminProfile = await resolveAdminProfile(req);
+      if (!adminProfile) {
+        return res.status(403).json({ error: 'Forbidden: Admin access required' });
+      }
+
+      const {
+        submissionId,
+        completion_status,
+        beaten_previous,
+        hasNoAchievements,
+        level,
+        platform,
+        achievements_before,
+        achievements_during,
+        hours_before,
+        hours_during,
+        multiplier,
+        points,
+        status,
+        rejectionReason,
+        userNotes,
+        adminEditNote
+      } = req.body || {};
+
+      const subId = submissionId || id;
+      if (!subId || typeof subId !== 'string') {
+        return res.status(400).json({ error: 'Missing or invalid submissionId' });
+      }
+
+      const validCompletionStatuses = ['unfinished', 'beaten', 'completed', 'abandoned'];
+      if (completion_status !== undefined && !validCompletionStatuses.includes(completion_status)) {
+        return res.status(400).json({ error: 'Invalid completion_status' });
+      }
+      const validBeatenPrev = ['yes', 'no'];
+      if (beaten_previous !== undefined && !validBeatenPrev.includes(beaten_previous)) {
+        return res.status(400).json({ error: 'Invalid beaten_previous value' });
+      }
+      const validStatuses = ['pending', 'verified', 'rejected'];
+      if (status !== undefined && !validStatuses.includes(status)) {
+        return res.status(400).json({ error: 'Invalid submission status' });
+      }
+
+      const { data: sub, error: subError } = await supabase
+        .from('submissions')
+        .select('*')
+        .eq('id', subId)
+        .maybeSingle();
+
+      if (subError || !sub) {
+        return res.status(404).json({ error: 'Submission not found' });
+      }
+
+      const existingMeta = parseNotesMeta(sub.notes || '');
+      const nextHasNoAch = hasNoAchievements !== undefined ? Boolean(hasNoAchievements) : existingMeta.hasNoAchievements;
+      const parsedLevel = level !== undefined && level !== null ? Number(level) : existingMeta.level;
+      const nextLevel = nextHasNoAch
+        ? (parsedLevel === 0 || parsedLevel === 1 || parsedLevel === 2 ? parsedLevel : 2)
+        : undefined;
+      const nextUserNotes = typeof userNotes === 'string'
+        ? userNotes.trim().slice(0, 2000)
+        : existingMeta.userNotes;
+      const nextEditNote = typeof adminEditNote === 'string'
+        ? adminEditNote.trim().slice(0, 2000)
+        : (existingMeta.adminEditNote || '');
+
+      const editorName = String(adminProfile.steam_name || adminProfile.discord_name || 'Admin').slice(0, 80);
+      const serializedNotes = serializeNotesMeta(
+        nextHasNoAch,
+        nextLevel,
+        nextUserNotes,
+        existingMeta.adminName,
+        existingMeta.adminId,
+        nextEditNote,
+        nextEditNote ? editorName : undefined,
+        nextEditNote ? new Date().toISOString() : undefined
+      );
+
+      const finalStatus = status || sub.status || 'pending';
+      const parsedAchBefore = achievements_before !== undefined && Number.isFinite(Number(achievements_before))
+        ? Math.max(0, Math.round(Number(achievements_before)))
+        : Number(sub.achievements_before || 0);
+      const parsedAchDuring = achievements_during !== undefined && Number.isFinite(Number(achievements_during))
+        ? Math.max(0, Math.round(Number(achievements_during)))
+        : Number(sub.achievements_during || 0);
+      const parsedHoursBefore = hours_before !== undefined && Number.isFinite(Number(hours_before))
+        ? Math.max(0, parseFloat(Number(hours_before).toFixed(2)))
+        : Number(sub.hours_before || 0);
+      const parsedHoursDuring = hours_during !== undefined && Number.isFinite(Number(hours_during))
+        ? Math.max(0, parseFloat(Number(hours_during).toFixed(2)))
+        : Number(sub.hours_during || 0);
+
+      const adjustedHours = Math.max(0, parsedHoursDuring - parsedHoursBefore);
+      let computedMult = 1.0;
+      if (adjustedHours < 8) computedMult = 1.0;
+      else if (adjustedHours < 15) computedMult = 2.0;
+      else if (adjustedHours < 25) computedMult = 3.0;
+      else computedMult = 4.0;
+
+      const finalMultiplier = multiplier !== undefined && Number.isFinite(Number(multiplier)) && Number(multiplier) > 0
+        ? parseFloat(Number(multiplier).toFixed(2))
+        : computedMult;
+
+      const finalPoints = points !== undefined && Number.isFinite(Number(points))
+        ? Math.max(0, Math.round(Number(points)))
+        : Number(sub.points || sub.calculated_score || 0);
+      const storedPoints = finalStatus === 'rejected' ? 0 : finalPoints;
+
+      const updateData: any = {
+        completion_status: completion_status || sub.completion_status || 'unfinished',
+        beaten_previous: beaten_previous || sub.beaten_previous || 'no',
+        platform: typeof platform === 'string' && platform.trim() ? platform.trim().slice(0, 60) : (sub.platform || 'Steam'),
+        achievements_before: parsedAchBefore,
+        achievements_during: parsedAchDuring,
+        hours_before: parsedHoursBefore,
+        hours_during: parsedHoursDuring,
+        multiplier: finalMultiplier,
+        points: storedPoints,
+        calculated_score: storedPoints,
+        status: finalStatus,
+        rejection_reason: finalStatus === 'rejected'
+          ? (typeof rejectionReason === 'string' ? rejectionReason.trim().slice(0, 1000) : (sub.rejection_reason || null))
+          : null,
+        notes: serializedNotes
+      };
+
+      const { data: updatedSub, error: updateError } = await supabase
+        .from('submissions')
+        .update(updateData)
+        .eq('id', subId)
+        .select('*')
+        .maybeSingle();
+
+      if (updateError) {
+        return res.status(500).json({ error: updateError.message || 'Failed to update submission' });
+      }
+
+      const newTotal = await syncUserPoints(sub.user_id);
+      return res.status(200).json({
+        success: true,
+        submission: updatedSub || { ...sub, ...updateData },
+        pointsAwarded: storedPoints,
+        newTotal
+      });
+    }
+
     // 1. Verify Submission: POST /api/admin/verify-submission
     if (path.includes('verify-submission') || (req.method === 'POST' && req.body?.submissionId)) {
       const { submissionId, status, points, rejectionReason, hours, achievements, multiplier, notes } = req.body || {};
@@ -292,13 +554,28 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         return res.status(400).json({ error: 'No active or target event found' });
       }
 
-      // Update user's profile team in profiles table
+      // Update user's profile team in profiles table safely
       try {
-        const profileOrParts = candidateKeys.map(k => `steamid.eq.${k},discord_id.eq.${k},id.eq.${k}`).join(',');
-        await supabase
-          .from('profiles')
-          .update({ team: finalTeam })
-          .or(profileOrParts);
+        if (prof?.id) {
+          await supabase.from('profiles').update({ team: finalTeam }).eq('id', prof.id);
+        }
+        if (prof?.steamid) {
+          await supabase.from('profiles').update({ team: finalTeam }).eq('steamid', prof.steamid);
+        }
+        if (prof?.discord_id) {
+          await supabase.from('profiles').update({ team: finalTeam }).eq('discord_id', prof.discord_id);
+        }
+        const tid = String(targetId).trim();
+        if (/^\d{15,20}$/.test(tid)) {
+          await supabase.from('profiles').update({ team: finalTeam }).eq('steamid', tid);
+        }
+        const tidClean = tid.replace('discord_', '');
+        if (/^\d{16,21}$/.test(tidClean)) {
+          await supabase.from('profiles').update({ team: finalTeam }).eq('discord_id', tidClean);
+        }
+        if (isUuid(tid)) {
+          await supabase.from('profiles').update({ team: finalTeam }).eq('id', tid);
+        }
       } catch (profErr) {
         console.warn('[Admin API] Failed to update profile team in profiles table:', profErr);
       }

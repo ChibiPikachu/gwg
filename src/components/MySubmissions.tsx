@@ -11,6 +11,9 @@ export interface SubmissionNotesMeta {
   userNotes: string;
   adminName?: string;
   adminId?: string;
+  adminEditNote?: string;
+  adminEditedBy?: string;
+  adminEditedAt?: string;
 }
 
 export function parseNotesMeta(notes: string): SubmissionNotesMeta {
@@ -29,7 +32,10 @@ export function parseNotesMeta(notes: string): SubmissionNotesMeta {
             level: meta.level,
             userNotes,
             adminName: meta.adminName,
-            adminId: meta.adminId
+            adminId: meta.adminId,
+            adminEditNote: typeof meta.adminEditNote === 'string' ? meta.adminEditNote : undefined,
+            adminEditedBy: typeof meta.adminEditedBy === 'string' ? meta.adminEditedBy : undefined,
+            adminEditedAt: typeof meta.adminEditedAt === 'string' ? meta.adminEditedAt : undefined
           };
         } catch (e) {
           // Fallback
@@ -45,14 +51,30 @@ export function parseNotesMeta(notes: string): SubmissionNotesMeta {
 }
 
 export function serializeNotesMeta(
-  hasNoAchievements: boolean, 
-  level: number | undefined, 
+  hasNoAchievements: boolean,
+  level: number | undefined,
   userNotes: string,
   adminName?: string,
-  adminId?: string
+  adminId?: string,
+  adminEditNote?: string,
+  adminEditedBy?: string,
+  adminEditedAt?: string
 ): string {
-  if (hasNoAchievements || adminName || adminId || level !== undefined) {
-    return `__META_START__${JSON.stringify({ hasNoAchievements, level, adminName, adminId })}__META_END__${userNotes}`;
+  const cleanEditNote = typeof adminEditNote === 'string' ? adminEditNote.trim() : '';
+  const metaObj: Record<string, any> = {};
+  if (hasNoAchievements) {
+    metaObj.hasNoAchievements = true;
+    if (level !== undefined) metaObj.level = level;
+  }
+  if (adminName) metaObj.adminName = adminName;
+  if (adminId) metaObj.adminId = adminId;
+  if (cleanEditNote) {
+    metaObj.adminEditNote = cleanEditNote;
+    if (adminEditedBy) metaObj.adminEditedBy = adminEditedBy;
+    if (adminEditedAt) metaObj.adminEditedAt = adminEditedAt;
+  }
+  if (Object.keys(metaObj).length > 0) {
+    return `__META_START__${JSON.stringify(metaObj)}__META_END__${userNotes}`;
   }
   return userNotes;
 }
@@ -693,7 +715,18 @@ export default function MySubmissions() {
     }
 
     const isNoAchievements = formData.hasNoAchievements || formData.platform === 'Nintendo';
-    const serializedNotes = serializeNotesMeta(isNoAchievements, formData.level, formData.notes);
+    const existingSubForNotes = editingId ? submissions.find(s => s.id === editingId) : null;
+    const existingMeta = existingSubForNotes ? parseNotesMeta(existingSubForNotes.notes || '') : null;
+    const serializedNotes = serializeNotesMeta(
+      isNoAchievements,
+      formData.level,
+      formData.notes,
+      existingMeta?.adminName,
+      existingMeta?.adminId,
+      existingMeta?.adminEditNote,
+      existingMeta?.adminEditedBy,
+      existingMeta?.adminEditedAt
+    );
 
     if (areSubmissionsLocked) {
       alert('Submissions are locked for this event because the countdown has ended or submissions are closed.');
@@ -1524,6 +1557,18 @@ export default function MySubmissions() {
                         {sub.rejection_reason}
                       </div>
                     )}
+                    {(() => {
+                      const subMeta = parseNotesMeta(sub.notes || '');
+                      if (!subMeta.adminEditNote) return null;
+                      return (
+                        <div className="p-2 bg-amber-500/10 border border-amber-500/20 rounded-lg text-[9px] dark:text-amber-200 text-amber-900 leading-tight" title={subMeta.adminEditNote}>
+                          <span className="font-bold uppercase text-amber-500 dark:text-amber-400 block mb-0.5">
+                            Admin Edit{subMeta.adminEditedBy ? ` (${subMeta.adminEditedBy})` : ''}:
+                          </span>
+                          <span className="line-clamp-3 break-words">{subMeta.adminEditNote}</span>
+                        </div>
+                      );
+                    })()}
                     {sub.status === 'verified' && (
                       <div className="text-[9px] font-bold opacity-40">
                         Awarded {sub.points || 0} PTS
@@ -1657,6 +1702,18 @@ export default function MySubmissions() {
                         {sub.rejection_reason}
                       </div>
                     )}
+                    {(() => {
+                      const subMeta = parseNotesMeta(sub.notes || '');
+                      if (!subMeta.adminEditNote) return null;
+                      return (
+                        <div className="p-2 bg-amber-500/10 border border-amber-500/20 rounded-lg text-[9px] dark:text-amber-200 text-amber-900 leading-tight" title={subMeta.adminEditNote}>
+                          <span className="font-bold uppercase text-amber-500 dark:text-amber-400 block mb-0.5">
+                            Admin Edit{subMeta.adminEditedBy ? ` (${subMeta.adminEditedBy})` : ''}:
+                          </span>
+                          <span className="line-clamp-2 break-words">{subMeta.adminEditNote}</span>
+                        </div>
+                      );
+                    })()}
                     {sub.status === 'verified' && (
                       <div className="text-[9px] font-extrabold opacity-40 uppercase tracking-tighter">
                         Awarded {sub.points || 0} PTS

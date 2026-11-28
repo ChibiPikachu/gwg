@@ -372,6 +372,9 @@ interface SubmissionNotesMeta {
   userNotes: string;
   adminName?: string;
   adminId?: string;
+  adminEditNote?: string;
+  adminEditedBy?: string;
+  adminEditedAt?: string;
 }
 
 function parseNotesMeta(notes: string): SubmissionNotesMeta {
@@ -390,7 +393,10 @@ function parseNotesMeta(notes: string): SubmissionNotesMeta {
             level: meta.level,
             userNotes,
             adminName: meta.adminName,
-            adminId: meta.adminId
+            adminId: meta.adminId,
+            adminEditNote: typeof meta.adminEditNote === 'string' ? meta.adminEditNote : undefined,
+            adminEditedBy: typeof meta.adminEditedBy === 'string' ? meta.adminEditedBy : undefined,
+            adminEditedAt: typeof meta.adminEditedAt === 'string' ? meta.adminEditedAt : undefined
           };
         } catch (e) {
           // Fallback
@@ -406,14 +412,30 @@ function parseNotesMeta(notes: string): SubmissionNotesMeta {
 }
 
 function serializeNotesMeta(
-  hasNoAchievements: boolean, 
-  level: number | undefined, 
+  hasNoAchievements: boolean,
+  level: number | undefined,
   userNotes: string,
   adminName?: string,
-  adminId?: string
+  adminId?: string,
+  adminEditNote?: string,
+  adminEditedBy?: string,
+  adminEditedAt?: string
 ): string {
-  if (hasNoAchievements || adminName || adminId || level !== undefined) {
-    return `__META_START__${JSON.stringify({ hasNoAchievements, level, adminName, adminId })}__META_END__${userNotes}`;
+  const cleanEditNote = typeof adminEditNote === 'string' ? adminEditNote.trim() : '';
+  const metaObj: Record<string, any> = {};
+  if (hasNoAchievements) {
+    metaObj.hasNoAchievements = true;
+    if (level !== undefined) metaObj.level = level;
+  }
+  if (adminName) metaObj.adminName = adminName;
+  if (adminId) metaObj.adminId = adminId;
+  if (cleanEditNote) {
+    metaObj.adminEditNote = cleanEditNote;
+    if (adminEditedBy) metaObj.adminEditedBy = adminEditedBy;
+    if (adminEditedAt) metaObj.adminEditedAt = adminEditedAt;
+  }
+  if (Object.keys(metaObj).length > 0) {
+    return `__META_START__${JSON.stringify(metaObj)}__META_END__${userNotes}`;
   }
   return userNotes;
 }
@@ -4922,6 +4944,198 @@ async function createServer() {
     } catch (err: any) {
       console.error('Verify submission failed:', err);
       res.status(500).json({ error: err?.message || 'Failed to update submission' });
+    }
+  });
+
+  app.post('/api/admin/edit-submission', async (req, res) => {
+    const {
+      submissionId,
+      completion_status,
+      beaten_previous,
+      hasNoAchievements,
+      level,
+      platform,
+      achievements_before,
+      achievements_during,
+      hours_before,
+      hours_during,
+      multiplier,
+      points,
+      status,
+      rejectionReason,
+      userNotes,
+      adminEditNote
+    } = req.body || {};
+
+    if (!submissionId || typeof submissionId !== 'string') {
+      return res.status(400).json({ error: 'Missing or invalid submissionId' });
+    }
+
+    const validCompletionStatuses = ['unfinished', 'beaten', 'completed', 'abandoned'];
+    if (completion_status !== undefined && !validCompletionStatuses.includes(completion_status)) {
+      return res.status(400).json({ error: 'Invalid completion_status' });
+    }
+
+    const validBeatenPrev = ['yes', 'no'];
+    if (beaten_previous !== undefined && !validBeatenPrev.includes(beaten_previous)) {
+      return res.status(400).json({ error: 'Invalid beaten_previous value' });
+    }
+
+    const validStatuses = ['pending', 'verified', 'rejected'];
+    if (status !== undefined && !validStatuses.includes(status)) {
+      return res.status(400).json({ error: 'Invalid submission status' });
+    }
+
+    const currentUser = (req as any).user;
+    const editorId = String(currentUser?.steamid || currentUser?.steamId || currentUser?.id || 'admin');
+    const editorName = String(
+      currentUser?.steam_name ||
+      currentUser?.discord_name ||
+      currentUser?.displayName ||
+      'Admin'
+    ).slice(0, 80);
+
+    const supabase = getSupabase();
+    if (!supabase) return res.status(500).json({ error: 'Database unavailable' });
+
+    try {
+      const { data: sub, error: subError } = await supabase
+        .from('submissions')
+        .select('*')
+        .eq('id', submissionId)
+        .maybeSingle();
+
+      if (subError || !sub) {
+        return res.status(404).json({ error: 'Submission not found' });
+      }
+
+      const existingMeta = parseNotesMeta(sub.notes || '');
+      const nextHasNoAch = hasNoAchievements !== undefined ? Boolean(hasNoAchievements) : existingMeta.hasNoAchievements;
+      const parsedLevel = level !== undefined && level !== null ? Number(level) : existingMeta.level;
+      const nextLevel = nextHasNoAch
+        ? (parsedLevel === 0 || parsedLevel === 1 || parsedLevel === 2 ? parsedLevel : 2)
+        : undefined;
+      const nextUserNotes = typeof userNotes === 'string'
+        ? userNotes.trim().slice(0, 2000)
+        : existingMeta.userNotes;
+
+      const nextEditNote = typeof adminEditNote === 'string'
+        ? adminEditNote.trim().slice(0, 2000)
+        : (existingMeta.adminEditNote || '');
+
+      const nextEditedBy = nextEditNote ? editorName : undefined;
+      const nextEditedAt = nextEditNote ? new Date().toISOString() : undefined;
+
+      const serializedNotes = serializeNotesMeta(
+        nextHasNoAch,
+        nextLevel,
+        nextUserNotes,
+        existingMeta.adminName,
+        existingMeta.adminId,
+        nextEditNote,
+        nextEditedBy,
+        nextEditedAt
+      );
+
+      const finalStatus = status || sub.status || 'pending';
+      const parsedAchBefore = achievements_before !== undefined && Number.isFinite(Number(achievements_before))
+        ? Math.max(0, Math.round(Number(achievements_before)))
+        : Number(sub.achievements_before || 0);
+      const parsedAchDuring = achievements_during !== undefined && Number.isFinite(Number(achievements_during))
+        ? Math.max(0, Math.round(Number(achievements_during)))
+        : Number(sub.achievements_during || 0);
+      const parsedHoursBefore = hours_before !== undefined && Number.isFinite(Number(hours_before))
+        ? Math.max(0, parseFloat(Number(hours_before).toFixed(2)))
+        : Number(sub.hours_before || 0);
+      const parsedHoursDuring = hours_during !== undefined && Number.isFinite(Number(hours_during))
+        ? Math.max(0, parseFloat(Number(hours_during).toFixed(2)))
+        : Number(sub.hours_during || 0);
+
+      const adjustedHours = Math.max(0, parsedHoursDuring - parsedHoursBefore);
+      let computedMult = 1.0;
+      if (adjustedHours < 8) computedMult = 1.0;
+      else if (adjustedHours < 15) computedMult = 2.0;
+      else if (adjustedHours < 25) computedMult = 3.0;
+      else computedMult = 4.0;
+
+      const finalMultiplier = multiplier !== undefined && Number.isFinite(Number(multiplier)) && Number(multiplier) > 0
+        ? parseFloat(Number(multiplier).toFixed(2))
+        : computedMult;
+
+      const finalCompletionStatus = completion_status || sub.completion_status || 'unfinished';
+      const finalBeatenPrev = beaten_previous || sub.beaten_previous || 'no';
+      const finalPlatform = typeof platform === 'string' && platform.trim()
+        ? platform.trim().slice(0, 60)
+        : (sub.platform || 'Steam');
+
+      const finalPoints = points !== undefined && Number.isFinite(Number(points))
+        ? Math.max(0, Math.round(Number(points)))
+        : Number(sub.points || sub.calculated_score || 0);
+
+      const storedPoints = finalStatus === 'rejected' ? 0 : finalPoints;
+
+      const updateData: any = {
+        completion_status: finalCompletionStatus,
+        beaten_previous: finalBeatenPrev,
+        platform: finalPlatform,
+        achievements_before: parsedAchBefore,
+        achievements_during: parsedAchDuring,
+        hours_before: parsedHoursBefore,
+        hours_during: parsedHoursDuring,
+        multiplier: finalMultiplier,
+        points: storedPoints,
+        calculated_score: storedPoints,
+        status: finalStatus,
+        rejection_reason: finalStatus === 'rejected'
+          ? (typeof rejectionReason === 'string' ? rejectionReason.trim().slice(0, 1000) : (sub.rejection_reason || null))
+          : null,
+        notes: serializedNotes
+      };
+
+      if (editorId) {
+        updateData.verifier_id = editorId;
+      }
+
+      let { data: updatedSub, error: updateError } = await supabase
+        .from('submissions')
+        .update(updateData)
+        .eq('id', submissionId)
+        .select('*')
+        .maybeSingle();
+
+      if (updateError && (updateError.message?.includes('verifier_id') || updateError.code === 'PGRST204')) {
+        delete updateData.verifier_id;
+        const retry = await supabase
+          .from('submissions')
+          .update(updateData)
+          .eq('id', submissionId)
+          .select('*')
+          .maybeSingle();
+        updatedSub = retry.data;
+        updateError = retry.error;
+      }
+
+      if (updateError) {
+        console.error('[Admin Edit Submission DB Error]:', updateError);
+        return res.status(500).json({ error: updateError.message || 'Failed to update submission' });
+      }
+
+      let newTotal = 0;
+      try {
+        newTotal = await syncUserPoints(supabase, sub.user_id);
+      } catch (syncErr) {
+        console.warn('[Admin Edit Sync User Points Warning]:', syncErr);
+      }
+
+      res.json({
+        success: true,
+        submission: updatedSub || { ...sub, ...updateData },
+        pointsAwarded: storedPoints,
+        newTotal
+      });
+    } catch (err: any) {
+      console.error('[Admin Edit Submission] Failed:', err);
+      res.status(500).json({ error: err?.message || 'Failed to edit submission' });
     }
   });
 
