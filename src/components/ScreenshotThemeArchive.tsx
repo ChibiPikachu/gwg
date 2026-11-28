@@ -48,6 +48,7 @@ interface ScreenshotThemeArchiveProps {
   isAdmin: boolean;
   onOpenLightbox: (submissionId: string) => void;
   onViewProfile?: (userId: string) => void;
+  onFilterByUser?: (userId: string) => void;
   onSwitchToAllSubmissions?: () => void;
   allScreenshotEvents?: any[];
   allSubmissions?: any[];
@@ -62,6 +63,7 @@ export default function ScreenshotThemeArchive({
   isAdmin,
   onOpenLightbox,
   onViewProfile,
+  onFilterByUser,
   onSwitchToAllSubmissions,
   allScreenshotEvents = [],
   allSubmissions = [],
@@ -577,12 +579,17 @@ export default function ScreenshotThemeArchive({
                             <div className="pt-2 border-t border-white/10 flex items-center justify-between gap-2">
                               <div 
                                 onClick={(e) => {
-                                  if (onViewProfile && winner.user_id) {
+                                  if (!winner.user_id) return;
+                                  if (onFilterByUser) {
+                                    e.stopPropagation();
+                                    onFilterByUser(winner.user_id);
+                                  } else if (onViewProfile) {
                                     e.stopPropagation();
                                     onViewProfile(winner.user_id);
                                   }
                                 }}
-                                className="flex items-center gap-1.5 min-w-0 hover:opacity-80 transition-opacity"
+                                title={onFilterByUser ? `View all screenshots by ${winner.user_name}` : `View ${winner.user_name}'s profile`}
+                                className="flex items-center gap-1.5 min-w-0 cursor-pointer hover:opacity-80 transition-opacity"
                               >
                                 {winner.user_avatar ? (
                                   <img
@@ -595,7 +602,7 @@ export default function ScreenshotThemeArchive({
                                     <User size={10} className="text-white/70" />
                                   </div>
                                 )}
-                                <span className="text-xs font-medium text-slate-300 truncate">
+                                <span className="text-xs font-medium text-slate-300 truncate hover:underline">
                                   {winner.user_name}
                                 </span>
                               </div>

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   Camera, Image as ImageIcon, Upload, Eye, EyeOff, Heart, MessageSquare, 
   Sparkles, Trophy, ShieldCheck, Filter, Star, CheckCircle, AlertCircle, 
@@ -379,10 +379,30 @@ export default function ScreenshotContest({
   const [tallyResults, setTallyResults] = useState<any[] | null>(null);
   const [isTallying, setIsTallying] = useState(false);
 
-  // Admin user submission counts breakdown modal and user filter
+  // User submission counts breakdown modal and user filter
   const [adminUserModalOpen, setAdminUserModalOpen] = useState(false);
   const [adminFilterUserId, setAdminFilterUserId] = useState<string | null>(null);
   const [userSearchTerm, setUserSearchTerm] = useState('');
+  const gallerySectionRef = useRef<HTMLDivElement | null>(null);
+
+  const handleFilterByUser = (userId: string, options?: { toggle?: boolean; showAllEvents?: boolean }) => {
+    if (!userId) return;
+    if (options?.toggle && adminFilterUserId === userId) {
+      setAdminFilterUserId(null);
+      return;
+    }
+    setAdminFilterUserId(userId);
+    if (options?.showAllEvents) {
+      setSelectedEventId('all');
+    }
+    if (activeTab === 'mine' || activeTab === 'archive') {
+      setActiveTab('all');
+    }
+    setLightboxSubId(null);
+    setTimeout(() => {
+      gallerySectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 50);
+  };
 
   // Event Theme Description state (toggleable for all users, editable for admins)
   const [showThemeDescription, setShowThemeDescription] = useState<boolean>(false);
@@ -1846,7 +1866,7 @@ interface UserSubmissionStat {
         if (activeTab === 'rejected') return false;
       }
 
-      if (adminFilterUserId && sub.user_id !== adminFilterUserId) return false;
+      if (adminFilterUserId && String(sub.user_id) !== String(adminFilterUserId)) return false;
       if (activeTab === 'voting' && !sub.is_selected) return false;
       if (activeTab === 'mine' && !isUserSubmission(sub.user_id)) return false;
       if (searchGame.trim()) {
@@ -2003,23 +2023,7 @@ interface UserSubmissionStat {
         </div>
       )}
 
-      {/* Admin Active User Filter Banner */}
-      {adminFilterUserId && (
-        <div className="bg-slate-500/15 border border-slate-500/30 rounded-2xl p-3 px-4 flex items-center justify-between gap-3 text-xs text-slate-200">
-          <div className="flex items-center gap-2">
-            <Filter size={15} className="text-slate-400 shrink-0" />
-            <span>
-              Admin Filter Active: Viewing screenshots submitted by <strong className="text-white font-bold">{userSubmissionCounts[adminFilterUserId]?.name || 'User'}</strong> ({userSubmissionCounts[adminFilterUserId]?.count || 0}/10 uploads)
-            </span>
-          </div>
-          <button
-            onClick={() => setAdminFilterUserId(null)}
-            className="text-[11px] font-bold bg-slate-500/20 hover:bg-slate-500/30 text-slate-200 px-3 py-1 rounded-lg border border-slate-500/30 transition-colors cursor-pointer flex items-center gap-1 shrink-0"
-          >
-            <X size={12} /> Clear User Filter
-          </button>
-        </div>
-      )}
+      {/* Active user filter banner is rendered directly above the submissions gallery */}
 
       {/* Header Banner */}
       <div className="relative overflow-hidden rounded-3xl dark:bg-[#111111] bg-white border border-black/5 dark:border-white/10 p-6 md:p-10 shadow-xl">
@@ -2374,10 +2378,10 @@ interface UserSubmissionStat {
                       <div 
                         onClick={(e) => {
                           e.stopPropagation();
-                          if (sub.user_id) onViewProfile?.(sub.user_id);
+                          if (sub.user_id) handleFilterByUser(sub.user_id);
                         }}
                         className="flex items-center gap-1.5 truncate cursor-pointer hover:opacity-80 transition-opacity"
-                        title={`View ${sub.user_name}'s profile`}
+                        title={`View all screenshots by ${sub.user_name}`}
                       >
                         {sub.user_avatar ? (
                           <img src={sub.user_avatar} alt="" className="w-5 h-5 rounded-full border border-white/20 shrink-0" />
@@ -2386,7 +2390,10 @@ interface UserSubmissionStat {
                             {sub.user_name?.[0]?.toUpperCase() || 'U'}
                           </div>
                         )}
-                        <span className="text-[11px] font-bold text-white truncate drop-shadow-sm hover:underline">
+                        <span className={cn(
+                          "text-[11px] font-bold truncate drop-shadow-sm hover:underline",
+                          adminFilterUserId === sub.user_id ? "text-amber-300 underline" : "text-white"
+                        )}>
                           {sub.user_name}
                         </span>
                       </div>
@@ -2827,6 +2834,44 @@ interface UserSubmissionStat {
         </div>
       )}
 
+      {/* Active User Filter Banner */}
+      <div ref={gallerySectionRef} className="scroll-mt-24">
+        {adminFilterUserId && activeTab !== 'archive' && (() => {
+          const matchedStat = userSubmissionCounts[adminFilterUserId];
+          const fallbackSub = !matchedStat ? submissions.find(s => String(s.user_id) === String(adminFilterUserId)) : null;
+          const filterName = matchedStat?.name || fallbackSub?.user_name || 'User';
+          const filterAvatar = matchedStat?.avatar || fallbackSub?.user_avatar || '';
+          const visibleCount = filteredSubmissions.length;
+          return (
+            <div className="mb-4 bg-black/5 dark:bg-white/5 border border-black/10 dark:border-white/15 rounded-2xl p-3 px-4 flex flex-wrap items-center justify-between gap-3 text-xs dark:text-slate-200 text-slate-700 animate-in fade-in slide-in-from-top-1">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Filter size={15} className={cn("shrink-0", teamTextAccent)} />
+                {filterAvatar ? (
+                  <img src={filterAvatar} alt="" className="w-6 h-6 rounded-full border border-white/20 shrink-0 object-cover" />
+                ) : (
+                  <div className="w-6 h-6 rounded-full bg-purple-500/20 text-purple-300 flex items-center justify-center font-bold text-[10px] shrink-0">
+                    {filterName?.[0]?.toUpperCase() || 'U'}
+                  </div>
+                )}
+                <span className="truncate">
+                  Showing screenshots by <strong className="dark:text-white text-slate-900 font-bold">{filterName}</strong>{' '}
+                  <span className="opacity-60">
+                    ({user?.isAdmin ? `${matchedStat?.count || visibleCount}/10 uploads` : `${visibleCount} ${visibleCount === 1 ? 'screenshot' : 'screenshots'}`})
+                  </span>
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAdminFilterUserId(null)}
+                className="text-[11px] font-bold bg-black/10 dark:bg-white/10 hover:bg-black/15 dark:hover:bg-white/20 dark:text-white text-slate-800 px-3 py-1.5 rounded-lg border border-black/10 dark:border-white/15 transition-colors cursor-pointer flex items-center gap-1 shrink-0"
+              >
+                <X size={12} /> Clear User Filter
+              </button>
+            </div>
+          );
+        })()}
+      </div>
+
       {/* Submissions Content or Theme Archive */}
       {activeTab === 'archive' ? (
         <ScreenshotThemeArchive
@@ -2834,7 +2879,7 @@ interface UserSubmissionStat {
           userTeam={userTeam as Team}
           isAdmin={Boolean(user?.isAdmin)}
           onOpenLightbox={(subId) => setLightboxSubId(subId)}
-          onViewProfile={onViewProfile}
+          onFilterByUser={(userId) => handleFilterByUser(userId, { showAllEvents: true })}
           allScreenshotEvents={allScreenshotEvents}
           allSubmissions={submissions}
           allVotes={votes}
@@ -2852,11 +2897,20 @@ interface UserSubmissionStat {
           <Camera size={40} className={cn("mx-auto opacity-30", teamTextAccent)} />
           <h3 className="text-base font-bold dark:text-white text-slate-800">No screenshots found</h3>
           <p className="text-xs opacity-50 max-w-md mx-auto">
-            {adminStatusFilter !== 'all'
+            {adminFilterUserId
+              ? 'This user has no screenshots matching the current event or filter.'
+              : adminStatusFilter !== 'all'
               ? `No ${adminStatusFilter === 'pending' ? 'pending review' : adminStatusFilter} screenshots found in this view.`
               : searchGame ? 'Try clearing your search filter.' : 'Be the first to submit a screenshot for your team!'}
           </p>
-          {adminStatusFilter !== 'all' ? (
+          {adminFilterUserId ? (
+            <button
+              onClick={() => setAdminFilterUserId(null)}
+              className={cn("mt-2 font-bold text-xs px-4 py-2 rounded-xl transition-colors cursor-pointer", teamSubtleBtn)}
+            >
+              Clear User Filter
+            </button>
+          ) : adminStatusFilter !== 'all' ? (
             <button
               onClick={() => setAdminStatusFilter('all')}
               className={cn("mt-2 font-bold text-xs px-4 py-2 rounded-xl transition-colors cursor-pointer", teamSubtleBtn)}
@@ -3192,10 +3246,10 @@ interface UserSubmissionStat {
                       <div 
                         onClick={(e) => {
                           e.stopPropagation();
-                          if (sub.user_id) onViewProfile?.(sub.user_id);
+                          if (sub.user_id) handleFilterByUser(sub.user_id, { toggle: true });
                         }}
                         className="flex items-center gap-1.5 sm:gap-2 min-w-0 truncate cursor-pointer hover:opacity-80 transition-opacity"
-                        title={`View ${sub.user_name}'s profile`}
+                        title={adminFilterUserId === sub.user_id ? 'Click to clear user filter' : `View all screenshots by ${sub.user_name}`}
                       >
                         {sub.user_avatar ? (
                           <img src={sub.user_avatar} alt="" className="w-5 h-5 sm:w-6 sm:h-6 rounded-full border border-white/10 shrink-0 object-cover" />
@@ -3204,7 +3258,10 @@ interface UserSubmissionStat {
                             {sub.user_name?.[0]?.toUpperCase() || 'U'}
                           </div>
                         )}
-                        <span className="text-[11px] sm:text-xs font-bold dark:text-white text-slate-800 truncate hover:underline">
+                        <span className={cn(
+                          "text-[11px] sm:text-xs font-bold truncate hover:underline",
+                          adminFilterUserId === sub.user_id ? cn(teamTextAccent, "underline") : "dark:text-white text-slate-800"
+                        )}>
                           {sub.user_name}
                         </span>
                       </div>
@@ -3460,16 +3517,28 @@ interface UserSubmissionStat {
                   {/* Top Row: User Avatar, Name, Team, Date and Badges */}
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 truncate">
-                      {sub.user_avatar ? (
-                        <img src={sub.user_avatar} alt="" className="w-6 h-6 rounded-full border border-white/10 shrink-0" />
-                      ) : (
-                        <div className="w-6 h-6 rounded-full bg-purple-500/20 text-purple-300 flex items-center justify-center font-bold text-[10px] shrink-0">
-                          {sub.user_name?.[0]?.toUpperCase() || 'U'}
-                        </div>
-                      )}
-                      <span className="text-xs font-bold dark:text-white text-slate-800 truncate">
-                        {sub.user_name}
-                      </span>
+                      <div
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (sub.user_id) handleFilterByUser(sub.user_id, { toggle: true });
+                        }}
+                        className="flex items-center gap-2 min-w-0 truncate cursor-pointer hover:opacity-80 transition-opacity"
+                        title={adminFilterUserId === sub.user_id ? 'Click to clear user filter' : `View all screenshots by ${sub.user_name}`}
+                      >
+                        {sub.user_avatar ? (
+                          <img src={sub.user_avatar} alt="" className="w-6 h-6 rounded-full border border-white/10 shrink-0 object-cover" />
+                        ) : (
+                          <div className="w-6 h-6 rounded-full bg-purple-500/20 text-purple-300 flex items-center justify-center font-bold text-[10px] shrink-0">
+                            {sub.user_name?.[0]?.toUpperCase() || 'U'}
+                          </div>
+                        )}
+                        <span className={cn(
+                          "text-xs font-bold truncate hover:underline",
+                          adminFilterUserId === sub.user_id ? cn(teamTextAccent, "underline") : "dark:text-white text-slate-800"
+                        )}>
+                          {sub.user_name}
+                        </span>
+                      </div>
 
                       {sub.user_team && sub.user_team !== 'none' && (
                         <span className={cn(
@@ -5293,12 +5362,11 @@ interface UserSubmissionStat {
                       <div 
                         onClick={() => {
                           if (currentSub.user_id) {
-                            setLightboxSubId(null);
-                            onViewProfile?.(currentSub.user_id);
+                            handleFilterByUser(currentSub.user_id);
                           }
                         }}
                         className="flex items-center gap-2.5 sm:gap-3 truncate cursor-pointer group/author hover:opacity-80 transition-opacity"
-                        title={`View ${currentSub.user_name}'s profile`}
+                        title={`View all screenshots by ${currentSub.user_name}`}
                       >
                         {currentSub.user_avatar ? (
                           <img src={currentSub.user_avatar} alt="" className="w-9 h-9 sm:w-10 sm:h-10 rounded-full border border-white/20 group-hover/author:border-white/50 transition-colors object-cover" />
@@ -5418,7 +5486,7 @@ interface UserSubmissionStat {
                               title="External image link (opens in another tab)"
                             >
                               <ExternalLink size={13} className="group-hover:translate-x-0.5 group-hover:-translate-y-0.5 transition-transform" />
-                              <span>Open in A New Tab</span>
+                              <span>Open in Another Tab</span>
                             </a>
                             {(user?.isAdmin || isUserSubmission(currentSub.user_id)) && (
                               <button
@@ -5429,7 +5497,7 @@ interface UserSubmissionStat {
                                 className="w-full py-1.5 px-3 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-white/80 hover:text-white text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer"
                               >
                                 <Edit3 size={12} className="text-sky-400" />
-                                <span>Edit</span>
+                                <span>Edit Link to Fix Mistakes</span>
                               </button>
                             )}
                           </div>
