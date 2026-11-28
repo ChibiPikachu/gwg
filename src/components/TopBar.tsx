@@ -626,7 +626,7 @@ export default function TopBar({ user, activeTab = 'submissions', onLogout, onPr
                                   </p>
                                   <div className="mt-1 flex items-center gap-2">
                                     <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
-                                      +{n.points || 20} PTS
+                                      +{n.points || 40} PTS
                                     </span>
                                     <span className="text-[9px] font-bold text-slate-400 hover:text-white">
                                       View submission →

@@ -62,15 +62,40 @@ export function isScreenshotEntry(s: any): boolean {
   const platform = String(s.platform || '').toLowerCase().trim();
   const gameName = String(s.game_name || '').toLowerCase().trim();
   const notes = String(s.notes || '').toLowerCase();
+
+  let hasScreenshotMeta = false;
+  if (typeof s.notes === 'string' && s.notes.includes('__META_START__')) {
+    const match = s.notes.match(/__META_START__(.*?)__META_END__/);
+    if (match && match[1]) {
+      try {
+        const parsed = JSON.parse(match[1]);
+        if (
+          parsed?.screenshotId ||
+          parsed?.screenshot_id ||
+          parsed?.type === 'screenshot_approved'
+        ) {
+          hasScreenshotMeta = true;
+        }
+      } catch {
+        // ignore JSON parse errors
+      }
+    }
+  }
+
   return (
+    hasScreenshotMeta ||
+    platform.includes('screenshot') ||
     gameName === 'screenshot points' ||
-    platform === 'screenshot points' ||
-    platform === 'screenshot submission' ||
-    platform === 'screenshot submissions' ||
-    platform === 'screenshot contest' ||
-    platform === 'screenshot' ||
+    gameName === 'screenshot submission' ||
+    gameName.startsWith('screenshot submission') ||
+    gameName.startsWith('screenshot contest') ||
+    gameName.includes('screenshot submission') ||
+    gameName.includes('screenshot contest') ||
     notes.includes('screenshot_adjustment') ||
-    notes.includes('screenshotid:')
+    notes.includes('"screenshotid"') ||
+    notes.includes('screenshotid:') ||
+    notes.includes('"screenshot_id"') ||
+    notes.includes('screenshot_id:')
   );
 }
 
