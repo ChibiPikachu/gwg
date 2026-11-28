@@ -294,6 +294,30 @@ export default function ScreenshotContest({
 
   // Filter and view state
   const [activeTab, setActiveTab] = useState<'all' | 'voting' | 'mine' | 'rejected' | 'archive'>('all');
+  const prevVotingActiveRef = useRef(false);
+  const hasManuallySelectedTabRef = useRef(false);
+
+  // Default to "For Voting" whenever the voting period is active
+  useEffect(() => {
+    const hasDeepLink = Boolean(targetSubmission?.id || initialSubmissionId);
+    if (isVotingActive && !prevVotingActiveRef.current) {
+      if (!hasDeepLink && activeTab !== 'archive') {
+        setActiveTab('voting');
+        hasManuallySelectedTabRef.current = false;
+      }
+    } else if (!isVotingActive && prevVotingActiveRef.current) {
+      if (!hasManuallySelectedTabRef.current && activeTab === 'voting') {
+        setActiveTab('all');
+      }
+    }
+    prevVotingActiveRef.current = isVotingActive;
+  }, [isVotingActive, targetSubmission, initialSubmissionId, activeTab]);
+
+  const handleSelectTab = (tab: 'all' | 'voting' | 'mine' | 'rejected' | 'archive') => {
+    hasManuallySelectedTabRef.current = true;
+    setActiveTab(tab);
+  };
+
   const [viewMode, setViewMode] = useState<'gallery' | 'list'>(() => {
     const saved = localStorage.getItem('screenshot_view_mode');
     return saved === 'list' ? 'list' : 'gallery';
@@ -385,17 +409,24 @@ export default function ScreenshotContest({
   const [userSearchTerm, setUserSearchTerm] = useState('');
   const gallerySectionRef = useRef<HTMLDivElement | null>(null);
 
+  const handleClearUserFilter = () => {
+    setAdminFilterUserId(null);
+    if (isVotingActive && !hasManuallySelectedTabRef.current) {
+      setActiveTab('voting');
+    }
+  };
+
   const handleFilterByUser = (userId: string, options?: { toggle?: boolean; showAllEvents?: boolean }) => {
     if (!userId) return;
     if (options?.toggle && adminFilterUserId === userId) {
-      setAdminFilterUserId(null);
+      handleClearUserFilter();
       return;
     }
     setAdminFilterUserId(userId);
     if (options?.showAllEvents) {
       setSelectedEventId('all');
     }
-    if (activeTab === 'mine' || activeTab === 'archive') {
+    if (activeTab === 'mine' || activeTab === 'archive' || activeTab === 'voting') {
       setActiveTab('all');
     }
     setLightboxSubId(null);
@@ -1812,9 +1843,14 @@ interface UserSubmissionStat {
   };
 
   // Featured Approved Screenshots for top showcase within selected event scope
+  // During the voting period, only highlight voting entries
   const featuredSubmissions = useMemo(() => {
-    return eventScopedSubmissions.filter(s => (s.status === 'approved' || s.status === 'verified')).slice(0, 6);
-  }, [eventScopedSubmissions]);
+    const approved = eventScopedSubmissions.filter(s => (s.status === 'approved' || s.status === 'verified'));
+    if (isVotingActive) {
+      return approved.filter(s => s.is_selected).slice(0, 6);
+    }
+    return approved.slice(0, 6);
+  }, [eventScopedSubmissions, isVotingActive]);
 
   // Status counts for admin filtering within current event scope
   const statusCounts = useMemo(() => {
@@ -2293,13 +2329,15 @@ interface UserSubmissionStat {
               </div>
               <div>
                 <h2 className="text-sm md:text-base font-black dark:text-white text-slate-900 tracking-tight flex items-center gap-2">
-                  Featured Highlights
+                  {isVotingActive ? 'Featured Voting Entries' : 'Featured Highlights'}
                   <span className={cn("text-[10px] font-black px-2 py-0.5 rounded-full border uppercase tracking-wider", teamBgAccent)}>
-                    {featuredSubmissions.length} Approved
+                    {featuredSubmissions.length} {isVotingActive ? 'For Voting' : 'Approved'}
                   </span>
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-white/40">
-                  Recent approved community screenshots. Click any capture to view in full-screen mode.
+                  {isVotingActive
+                    ? 'Voting period is active — highlighting screenshots entered for community voting.'
+                    : 'Recent approved community screenshots. Click any capture to view in full-screen mode.'}
                 </p>
               </div>
             </div>
@@ -2506,9 +2544,28 @@ interface UserSubmissionStat {
       <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3.5 border-b border-black/5 dark:border-white/5 pb-4">
         {/* Left: View Tabs */}
         <div className="flex items-center gap-2 overflow-x-auto pb-1 xl:pb-0 scrollbar-none w-full xl:w-auto">
+          {/* For Voting (placed first when voting period is active) */}
+          {isVotingActive && (
+            <button
+              onClick={() => handleSelectTab('voting')}
+              className={cn(
+                "px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0 shadow-sm",
+                activeTab === 'voting'
+                  ? teamActiveTab
+                  : "text-slate-500 dark:text-white/60 hover:text-slate-900 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/5 border border-transparent"
+              )}
+            >
+              <Star size={14} className={activeTab === 'voting' ? "fill-current" : currentTeamStyle.iconText} />
+              <span>For Voting</span>
+              <span className="text-[10px] px-1.5 py-0.5 rounded-full font-bold bg-black/5 dark:bg-white/10 opacity-80">
+                {eventScopedSubmissions.filter(s => s.is_selected && s.status !== 'rejected').length}
+              </span>
+            </button>
+          )}
+
           {/* All Submissions */}
           <button
-            onClick={() => setActiveTab('all')}
+            onClick={() => handleSelectTab('all')}
             className={cn(
               "px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0 shadow-sm",
               activeTab === 'all'
@@ -2525,7 +2582,7 @@ interface UserSubmissionStat {
 
           {/* My Screenshots */}
           <button
-            onClick={() => setActiveTab('mine')}
+            onClick={() => handleSelectTab('mine')}
             className={cn(
               "px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0 shadow-sm",
               activeTab === 'mine'
@@ -2540,26 +2597,28 @@ interface UserSubmissionStat {
             </span>
           </button>
 
-          {/* For Voting */}
-          <button
-            onClick={() => setActiveTab('voting')}
-            className={cn(
-              "px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0 shadow-sm",
-              activeTab === 'voting'
-                ? teamActiveTab
-                : "text-slate-500 dark:text-white/60 hover:text-slate-900 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/5 border border-transparent"
-            )}
-          >
-            <Star size={14} className={currentTeamStyle.iconText} />
-            <span>For Voting</span>
-            <span className="text-[10px] px-1.5 py-0.5 rounded-full font-bold bg-black/5 dark:bg-white/10 opacity-80">
-              {eventScopedSubmissions.filter(s => s.is_selected && s.status !== 'rejected').length}
-            </span>
-          </button>
+          {/* For Voting (standard position when voting is not active) */}
+          {!isVotingActive && (
+            <button
+              onClick={() => handleSelectTab('voting')}
+              className={cn(
+                "px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0 shadow-sm",
+                activeTab === 'voting'
+                  ? teamActiveTab
+                  : "text-slate-500 dark:text-white/60 hover:text-slate-900 dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/5 border border-transparent"
+              )}
+            >
+              <Star size={14} className={currentTeamStyle.iconText} />
+              <span>For Voting</span>
+              <span className="text-[10px] px-1.5 py-0.5 rounded-full font-bold bg-black/5 dark:bg-white/10 opacity-80">
+                {eventScopedSubmissions.filter(s => s.is_selected && s.status !== 'rejected').length}
+              </span>
+            </button>
+          )}
 
           {/* Theme Archive */}
           <button
-            onClick={() => setActiveTab('archive')}
+            onClick={() => handleSelectTab('archive')}
             className={cn(
               "px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-2 cursor-pointer whitespace-nowrap shrink-0 shadow-sm",
               activeTab === 'archive'
@@ -2862,7 +2921,7 @@ interface UserSubmissionStat {
               </div>
               <button
                 type="button"
-                onClick={() => setAdminFilterUserId(null)}
+                onClick={handleClearUserFilter}
                 className="text-[11px] font-bold bg-black/10 dark:bg-white/10 hover:bg-black/15 dark:hover:bg-white/20 dark:text-white text-slate-800 px-3 py-1.5 rounded-lg border border-black/10 dark:border-white/15 transition-colors cursor-pointer flex items-center gap-1 shrink-0"
               >
                 <X size={12} /> Clear User Filter
@@ -2885,7 +2944,7 @@ interface UserSubmissionStat {
           allVotes={votes}
           competitionEvents={competitionEvents}
           activeCompetitionEvent={activeCompetitionEvent}
-          onSwitchToAllSubmissions={() => setActiveTab('all')}
+          onSwitchToAllSubmissions={() => handleSelectTab(isVotingActive ? 'voting' : 'all')}
         />
       ) : loading ? (
         <div className="py-20 flex flex-col items-center justify-center gap-3 text-slate-400">
@@ -2901,11 +2960,11 @@ interface UserSubmissionStat {
               ? 'This user has no screenshots matching the current event or filter.'
               : adminStatusFilter !== 'all'
               ? `No ${adminStatusFilter === 'pending' ? 'pending review' : adminStatusFilter} screenshots found in this view.`
-              : searchGame ? 'Try clearing your search filter.' : 'Be the first to submit a screenshot for your team!'}
+              : searchGame ? 'Try clearing your search filter.' : activeTab === 'voting' ? 'No screenshots are currently marked for voting in this event.' : 'Be the first to submit a screenshot for your team!'}
           </p>
           {adminFilterUserId ? (
             <button
-              onClick={() => setAdminFilterUserId(null)}
+              onClick={handleClearUserFilter}
               className={cn("mt-2 font-bold text-xs px-4 py-2 rounded-xl transition-colors cursor-pointer", teamSubtleBtn)}
             >
               Clear User Filter
