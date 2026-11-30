@@ -18,10 +18,23 @@ export default function TopBar({ user, activeTab = 'submissions', onLogout, onPr
   const { theme, isDarkMode, toggleDarkMode } = useAuth();
   const colors = user ? TEAM_COLORS[user.team] : null;
   const [notifications, setNotifications] = React.useState<any[]>([]);
-  const [readIds, setReadIds] = React.useState<Set<string>>(() => {
-    const saved = localStorage.getItem('read_notification_ids');
-    return saved ? new Set(JSON.parse(saved)) : new Set();
-  });
+  // IDs already persisted as read BEFORE this browser session started (hidden on full reload)
+  const initialPersistedReadIdsRef = React.useRef<Set<string>>(
+    (() => {
+      try {
+        const saved = localStorage.getItem('read_notification_ids');
+        return saved ? new Set<string>(JSON.parse(saved)) : new Set<string>();
+      } catch {
+        return new Set<string>();
+      }
+    })()
+  );
+  // IDs marked read DURING this current browser session (stay visible in dropdown, styled as read, until page refresh)
+  const [sessionReadIds, setSessionReadIds] = React.useState<Set<string>>(() => new Set());
+  const sessionReadIdsRef = React.useRef<Set<string>>(sessionReadIds);
+  React.useEffect(() => {
+    sessionReadIdsRef.current = sessionReadIds;
+  }, [sessionReadIds]);
   const [showNotifications, setShowNotifications] = React.useState(false);
   const [showProfileMenu, setShowProfileMenu] = React.useState(false);
   
@@ -150,23 +163,84 @@ export default function TopBar({ user, activeTab = 'submissions', onLogout, onPr
     };
   }, []);
 
-  React.useEffect(() => {
-    localStorage.setItem('read_notification_ids', JSON.stringify(Array.from(readIds)));
-  }, [readIds]);
+  const persistReadNotifications = React.useCallback(async (idsToMark: string[]) => {
+    const cleanIds = Array.from(new Set(idsToMark.map(id => String(id)).filter(Boolean)));
+    if (cleanIds.length === 0) return;
+
+    // 1. Mark read in current session state (item stays visible in dropdown, loses unread dot & dims)
+    setSessionReadIds(prev => {
+      const next = new Set(prev);
+      cleanIds.forEach(id => next.add(id));
+      return next;
+    });
+
+    // 2. Persist locally so full page reload (F5) excludes previously read items
+    try {
+      const savedRaw = localStorage.getItem('read_notification_ids');
+      const persistedSet = new Set<string>(savedRaw ? JSON.parse(savedRaw) : []);
+      cleanIds.forEach(id => persistedSet.add(id));
+      localStorage.setItem('read_notification_ids', JSON.stringify(Array.from(persistedSet)));
+    } catch {
+      // ignore storage errors
+    }
+
+    // 3. Persist read status to backend / Supabase database
+    const primaryUserId = user?.steamId || user?.discordId || user?.uid;
+    if (!primaryUserId) return;
+
+    try {
+      await fetch('/api/screenshots', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(user?.steamId ? { 'x-steam-id': user.steamId } : {}),
+          ...(user?.uid ? { 'x-user-id': user.uid } : {})
+        },
+        body: JSON.stringify({
+          action: 'mark_notifications_read',
+          userId: primaryUserId,
+          notificationIds: cleanIds
+        })
+      });
+    } catch (err) {
+      console.warn('Failed to persist read notifications via API:', err);
+    }
+
+    if (isSupabaseConfigured && supabase) {
+      const dbIds = cleanIds.filter(id =>
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) || /^\d+$/.test(id)
+      );
+      if (dbIds.length > 0) {
+        const candidateIds = Array.from(new Set([
+          user?.steamId,
+          user?.uid,
+          user?.discordId,
+          user?.discordId ? `discord_${user.discordId}` : null
+        ].filter(Boolean))) as string[];
+        try {
+          await supabase
+            .from('notifications')
+            .update({ read: true })
+            .in('id', dbIds)
+            .in('user_id', candidateIds);
+        } catch {
+          // ignore direct client fallback error
+        }
+      }
+    }
+  }, [user?.steamId, user?.discordId, user?.uid]);
 
   const unreadNotifications = React.useMemo(() => {
-    return notifications.filter(n => !readIds.has(n.id));
-  }, [notifications, readIds]);
+    return notifications.filter(n => !sessionReadIds.has(String(n.id)));
+  }, [notifications, sessionReadIds]);
 
   const unreadCount = unreadNotifications.length;
 
   const markAllRead = () => {
-    setReadIds(new Set(notifications.map(n => n.id)));
-  };
-
-  const markAllReadAndClose = () => {
-    markAllRead();
-    setShowNotifications(false);
+    const unreadIds = unreadNotifications.map(n => String(n.id));
+    if (unreadIds.length > 0) {
+      persistReadNotifications(unreadIds);
+    }
   };
 
 
@@ -184,17 +258,28 @@ export default function TopBar({ user, activeTab = 'submissions', onLogout, onPr
       const mergedList: any[] = [];
       const seenIds = new Set<string>();
 
-      // 1. Fetch screenshot comment alerts and approvals from /api/screenshots?action=notifications
+      // 1. Fetch unread screenshot comment alerts and approvals from /api/screenshots?action=notifications
       try {
         const queryId = user.steamId || user.discordId || user.uid;
-        const res = await fetch(`/api/screenshots?action=notifications&userId=${queryId}`);
+        const res = await fetch(`/api/screenshots?action=notifications&userId=${encodeURIComponent(queryId)}&unreadOnly=true`);
         if (res.ok) {
           const data = await res.json();
           if (Array.isArray(data.notifications)) {
             data.notifications.forEach((n: any) => {
-              if (!seenIds.has(n.id)) {
-                seenIds.add(n.id);
-                mergedList.push(n);
+              const nid = String(n.id);
+              if (!seenIds.has(nid)) {
+                seenIds.add(nid);
+                const isScreenshotType =
+                  n.type === 'screenshot_comment' ||
+                  n.type === 'screenshot_approved' ||
+                  n.type === 'screenshot_rejected' ||
+                  Boolean(n.screenshot_id || n.screenshotId);
+                mergedList.push({
+                  ...n,
+                  id: nid,
+                  is_screenshot: isScreenshotType,
+                  screenshot_id: isScreenshotType ? (n.screenshot_id || n.screenshotId || n.submission_id || n.submissionId) : undefined
+                });
               }
             });
           }
@@ -203,20 +288,22 @@ export default function TopBar({ user, activeTab = 'submissions', onLogout, onPr
         console.warn('Failed to fetch screenshot notifications in TopBar:', err);
       }
 
-      // If Supabase is configured, also query 'notifications' table directly
+      // If Supabase is configured, also query unread rows from 'notifications' table directly
       if (isSupabaseConfigured && supabase) {
         try {
           const { data: dbNotifs } = await supabase
             .from('notifications')
             .select('*')
             .in('user_id', candidateIds)
+            .eq('read', false)
             .order('created_at', { ascending: false })
             .limit(15);
 
           if (dbNotifs && Array.isArray(dbNotifs)) {
             dbNotifs.forEach((n: any) => {
-              if (seenIds.has(n.id)) return;
-              seenIds.add(n.id);
+              const nid = String(n.id);
+              if (seenIds.has(nid)) return;
+              seenIds.add(nid);
 
               let parsedMeta: any = {};
               if (n.message && typeof n.message === 'string') {
@@ -226,24 +313,31 @@ export default function TopBar({ user, activeTab = 'submissions', onLogout, onPr
                 }
               }
               const cleanMessage = n.message ? n.message.replace(/<!--META:.*?-->/g, '').trim() : '';
-              const notifType = parsedMeta.type || (n.title?.includes('Comment') ? 'screenshot_comment' : (n.title?.includes('Approved') ? 'screenshot_approved' : 'general'));
+              const notifType = parsedMeta.type || (n.title?.includes('Comment') ? 'screenshot_comment' : (n.title?.includes('Screenshot') && n.title?.includes('Approved') ? 'screenshot_approved' : 'general'));
+              const isScreenshotType =
+                notifType === 'screenshot_comment' ||
+                notifType === 'screenshot_approved' ||
+                notifType === 'screenshot_rejected' ||
+                Boolean(parsedMeta.screenshot_id || parsedMeta.screenshotId);
 
               mergedList.push({
                 ...n,
                 ...parsedMeta,
-                id: n.id,
+                id: nid,
                 title: n.title,
                 message: cleanMessage,
                 content: parsedMeta.content || cleanMessage,
                 actor_name: parsedMeta.actor_name || parsedMeta.userName || 'Member',
                 actor_avatar: parsedMeta.actor_avatar || parsedMeta.userAvatar || '',
                 game_name: parsedMeta.game_name || parsedMeta.gameName || 'Screenshot',
-                submission_id: parsedMeta.submission_id || parsedMeta.submissionId,
-                submissionId: parsedMeta.submission_id || parsedMeta.submissionId,
+                submission_id: isScreenshotType ? (parsedMeta.submission_id || parsedMeta.submissionId) : undefined,
+                submissionId: isScreenshotType ? (parsedMeta.submission_id || parsedMeta.submissionId) : undefined,
+                screenshot_id: isScreenshotType ? (parsedMeta.screenshot_id || parsedMeta.screenshotId || parsedMeta.submission_id || parsedMeta.submissionId) : undefined,
                 image_url: parsedMeta.image_url || parsedMeta.imageUrl || '',
                 imageUrl: parsedMeta.image_url || parsedMeta.imageUrl || '',
                 type: notifType,
-                is_read: n.read ?? false
+                is_screenshot: isScreenshotType,
+                is_read: Boolean(n.read)
               });
             });
           }
@@ -265,8 +359,9 @@ export default function TopBar({ user, activeTab = 'submissions', onLogout, onPr
 
           if (!error && Array.isArray(subData)) {
             subData.forEach((s: any) => {
-              if (seenIds.has(s.id)) return;
-              seenIds.add(s.id);
+              const sid = String(s.id);
+              if (seenIds.has(sid)) return;
+              seenIds.add(sid);
 
               let targetScreenshotId: string | null = null;
               if (s.notes && typeof s.notes === 'string') {
@@ -281,19 +376,22 @@ export default function TopBar({ user, activeTab = 'submissions', onLogout, onPr
                 }
               }
 
-              const isScreenshot = Boolean(targetScreenshotId) || s.platform === 'Screenshot Event' || String(s.game_name || '').includes('Screenshot');
+              // Only treat actual Screenshot Contest submissions as screenshot-navigable (NOT game submissions or manual bonus points)
+              const isScreenshot = Boolean(targetScreenshotId) || s.platform === 'Screenshot Event';
               if (isScreenshot && targetScreenshotId) {
                 const alreadyNotified = mergedList.some((m: any) => 
-                  String(m.submission_id || m.submissionId) === targetScreenshotId && m.type === 'screenshot_approved'
+                  String(m.screenshot_id || m.submission_id || m.submissionId) === targetScreenshotId && m.type === 'screenshot_approved'
                 );
                 if (alreadyNotified) return;
               }
 
               mergedList.push({
                 ...s,
+                id: sid,
                 type: isScreenshot ? (s.status === 'verified' ? 'screenshot_approved' : (s.status === 'rejected' ? 'screenshot_rejected' : 'submission')) : 'submission',
-                submission_id: targetScreenshotId || s.id,
-                submissionId: targetScreenshotId || s.id,
+                screenshot_id: isScreenshot ? (targetScreenshotId || sid) : undefined,
+                submission_id: isScreenshot ? (targetScreenshotId || sid) : undefined,
+                submissionId: isScreenshot ? (targetScreenshotId || sid) : undefined,
                 is_screenshot: isScreenshot
               });
             });
@@ -315,8 +413,9 @@ export default function TopBar({ user, activeTab = 'submissions', onLogout, onPr
             if (Array.isArray(data)) {
               const filtered = data.filter(s => candidateIds.includes(String(s.user_id)) && s.status !== 'pending').slice(0, 8);
               filtered.forEach((s: any) => {
-                if (seenIds.has(s.id)) return;
-                seenIds.add(s.id);
+                const sid = String(s.id);
+                if (seenIds.has(sid)) return;
+                seenIds.add(sid);
 
                 let targetScreenshotId: string | null = null;
                 if (s.notes && typeof s.notes === 'string') {
@@ -331,19 +430,21 @@ export default function TopBar({ user, activeTab = 'submissions', onLogout, onPr
                   }
                 }
 
-                const isScreenshot = Boolean(targetScreenshotId) || s.platform === 'Screenshot Event' || String(s.game_name || '').includes('Screenshot');
+                const isScreenshot = Boolean(targetScreenshotId) || s.platform === 'Screenshot Event';
                 if (isScreenshot && targetScreenshotId) {
                   const alreadyNotified = mergedList.some((m: any) => 
-                    String(m.submission_id || m.submissionId) === targetScreenshotId && m.type === 'screenshot_approved'
+                    String(m.screenshot_id || m.submission_id || m.submissionId) === targetScreenshotId && m.type === 'screenshot_approved'
                   );
                   if (alreadyNotified) return;
                 }
 
                 mergedList.push({
                   ...s,
+                  id: sid,
                   type: isScreenshot ? (s.status === 'verified' ? 'screenshot_approved' : (s.status === 'rejected' ? 'screenshot_rejected' : 'submission')) : 'submission',
-                  submission_id: targetScreenshotId || s.id,
-                  submissionId: targetScreenshotId || s.id,
+                  screenshot_id: isScreenshot ? (targetScreenshotId || sid) : undefined,
+                  submission_id: isScreenshot ? (targetScreenshotId || sid) : undefined,
+                  submissionId: isScreenshot ? (targetScreenshotId || sid) : undefined,
                   is_screenshot: isScreenshot
                 });
               });
@@ -354,14 +455,34 @@ export default function TopBar({ user, activeTab = 'submissions', onLogout, onPr
         }
       }
 
-      // Sort all notifications by created_at descending
-      mergedList.sort((a, b) => {
-        const timeA = new Date(a.created_at || a.createdAt || 0).getTime();
-        const timeB = new Date(b.created_at || b.createdAt || 0).getTime();
-        return timeB - timeA;
+      // Exclude items already marked read in a previous session/page load,
+      // while preserving items read during THIS session so they stay visible until reload.
+      const sessionEligible = mergedList.filter((n: any) => {
+        const nid = String(n.id);
+        if (sessionReadIdsRef.current.has(nid)) return true;
+        if (n.read === true || n.is_read === true) return false;
+        if (initialPersistedReadIdsRef.current.has(nid)) return false;
+        return true;
       });
 
-      setNotifications(mergedList.slice(0, 25));
+      // Merge with any items already in state that were read during this session (in case DB now returns read=true on a realtime refetch)
+      setNotifications(prev => {
+        const combined = [...sessionEligible];
+        const combinedIds = new Set(combined.map(item => String(item.id)));
+        prev.forEach((existing) => {
+          const eid = String(existing.id);
+          if (sessionReadIdsRef.current.has(eid) && !combinedIds.has(eid)) {
+            combined.push(existing);
+            combinedIds.add(eid);
+          }
+        });
+        combined.sort((a, b) => {
+          const timeA = new Date(a.created_at || a.createdAt || 0).getTime();
+          const timeB = new Date(b.created_at || b.createdAt || 0).getTime();
+          return timeB - timeA;
+        });
+        return combined.slice(0, 25);
+      });
     };
 
     fetchAllNotifications();
@@ -479,12 +600,14 @@ export default function TopBar({ user, activeTab = 'submissions', onLogout, onPr
                   </button>
                 </div>
                 <div className="max-h-[400px] overflow-y-auto w-full">
-                  {unreadNotifications.length === 0 ? (
+                  {notifications.length === 0 ? (
                     <div className="p-8 text-center opacity-30 text-xs italic dark:text-white text-slate-500">No recent updates</div>
                   ) : (
-                    unreadNotifications.map((n) => {
-                      const isScreenshotNotif = n.type === 'screenshot_comment' || n.type === 'screenshot_approved' || n.type === 'screenshot_rejected' || Boolean(n.submission_id || n.submissionId) || Boolean(n.is_screenshot);
-                      let subId = n.submission_id || n.submissionId;
+                    notifications.map((n) => {
+                      const nid = String(n.id);
+                      const isRead = sessionReadIds.has(nid);
+
+                      let subId = n.screenshot_id || n.screenshotId;
                       if (!subId && n.notes && typeof n.notes === 'string') {
                         const match = n.notes.match(/__META_START__(.*?)__META_END__/);
                         if (match && match[1]) {
@@ -497,28 +620,35 @@ export default function TopBar({ user, activeTab = 'submissions', onLogout, onPr
                         }
                       }
 
+                      // ONLY navigate to the Screenshot Contest view for genuine screenshot notifications
+                      const isScreenshotNotif =
+                        n.type === 'screenshot_comment' ||
+                        n.type === 'screenshot_approved' ||
+                        n.type === 'screenshot_rejected' ||
+                        Boolean(n.screenshot_id || n.screenshotId) ||
+                        Boolean(n.is_screenshot);
+
                       const handleNotificationClick = () => {
-                        setReadIds(prev => {
-                          const next = new Set(prev);
-                          next.add(n.id);
-                          return next;
-                        });
-                        if (onNavigateToScreenshot) {
+                        if (!isRead) {
+                          persistReadNotifications([nid]);
+                        }
+                        if (isScreenshotNotif && onNavigateToScreenshot) {
                           setShowNotifications(false);
-                          onNavigateToScreenshot(subId || n.id, n);
+                          onNavigateToScreenshot(subId || n.submission_id || n.submissionId || nid, n);
                         }
                       };
 
                       return (
                         <div 
-                          key={n.id} 
+                          key={nid} 
                           className={cn(
-                            "p-4 border-b border-black/5 dark:border-white/5 dark:hover:bg-white/5 hover:bg-slate-50 transition-colors group relative cursor-pointer",
-                            !readIds.has(n.id) ? "dark:bg-white/[0.03] bg-sky-50/40" : ""
+                            "p-4 border-b border-black/5 dark:border-white/5 dark:hover:bg-white/5 hover:bg-slate-50 transition-all group relative",
+                            isScreenshotNotif ? "cursor-pointer" : "cursor-default",
+                            !isRead ? "dark:bg-white/[0.03] bg-sky-50/40" : "opacity-55"
                           )}
                           onClick={handleNotificationClick}
                         >
-                          {!readIds.has(n.id) && (
+                          {!isRead && (
                             <div className={cn("absolute top-5 left-2 w-1.5 h-1.5 rounded-full", theme.bg)} />
                           )}
                           <div className="flex gap-3 items-start pl-1">
@@ -692,6 +822,26 @@ export default function TopBar({ user, activeTab = 'submissions', onLogout, onPr
                                   )}
                                 </>
                               )}
+
+                              {/* Per-item read control / status */}
+                              <div className="mt-2 flex items-center justify-end">
+                                {!isRead ? (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      persistReadNotifications([nid]);
+                                    }}
+                                    className="text-[10px] font-bold uppercase tracking-wider opacity-50 hover:opacity-100 dark:text-white text-slate-600 transition-opacity cursor-pointer"
+                                  >
+                                    Mark as read
+                                  </button>
+                                ) : (
+                                  <span className="text-[9px] font-bold uppercase tracking-wider opacity-50 dark:text-white/60 text-slate-500">
+                                    Read
+                                  </span>
+                                )}
+                              </div>
                             </div>
                           </div>
                         </div>
@@ -701,8 +851,8 @@ export default function TopBar({ user, activeTab = 'submissions', onLogout, onPr
                 </div>
                 {unreadNotifications.length > 0 && (
                   <button 
-                    onClick={markAllReadAndClose}
-                    className="w-full py-3 dark:bg-white/5 bg-slate-50 hover:dark:bg-white/10 hover:bg-slate-100 text-[10px] font-bold uppercase tracking-widest opacity-40 hover:opacity-100 transition-all border-t border-black/5 dark:border-white/5 dark:text-white text-slate-600"
+                    onClick={markAllRead}
+                    className="w-full py-3 dark:bg-white/5 bg-slate-50 hover:dark:bg-white/10 hover:bg-slate-100 text-[10px] font-bold uppercase tracking-widest opacity-60 hover:opacity-100 transition-all border-t border-black/5 dark:border-white/5 dark:text-white text-slate-600 cursor-pointer"
                   >
                     Mark all as read
                   </button>

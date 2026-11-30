@@ -664,7 +664,7 @@ export default async function handler(req: Request, res: Response) {
             });
           }
 
-          // Check if user has any approved screenshot submissions not yet covered by a notification
+          // Check if user has any approved screenshot submissions not yet covered by a notification (including already-read ones)
           try {
             const { data: userSubs } = await supabase
               .from('screenshot_submissions')
@@ -686,6 +686,7 @@ export default async function handler(req: Request, res: Response) {
                       type: 'screenshot_approved',
                       submission_id: sub.id,
                       submissionId: sub.id,
+                      screenshot_id: sub.id,
                       game_name: sub.game_name || 'Screenshot Submission',
                       gameName: sub.game_name || 'Screenshot Submission',
                       image_url: sub.image_url || '',
@@ -706,7 +707,12 @@ export default async function handler(req: Request, res: Response) {
             console.warn('Error checking approved submissions for notifications:', e);
           }
 
-          return res.status(200).json({ notifications: formatted });
+          const unreadOnly = req.query.unreadOnly === 'true' || req.query.unread_only === 'true';
+          const resultList = unreadOnly
+            ? formatted.filter((n: any) => !n.read && !n.is_read)
+            : formatted;
+
+          return res.status(200).json({ notifications: resultList });
         }
 
         const filtered = candidateUserIds.length > 0
@@ -727,6 +733,7 @@ export default async function handler(req: Request, res: Response) {
                 type: 'screenshot_approved',
                 submission_id: sub.id,
                 submissionId: sub.id,
+                screenshot_id: sub.id,
                 game_name: sub.game_name || 'Screenshot Submission',
                 gameName: sub.game_name || 'Screenshot Submission',
                 image_url: sub.image_url || '',
@@ -743,7 +750,12 @@ export default async function handler(req: Request, res: Response) {
           }
         });
 
-        return res.status(200).json({ notifications: filtered });
+        const unreadOnly = req.query.unreadOnly === 'true' || req.query.unread_only === 'true';
+        const resultFiltered = unreadOnly
+          ? filtered.filter((n: any) => !n.read && !n.is_read)
+          : filtered;
+
+        return res.status(200).json({ notifications: resultFiltered });
       }
 
       // 1. Get Event, Submissions, Votes, Comments
@@ -1014,6 +1026,102 @@ export default async function handler(req: Request, res: Response) {
     }
 
     if (method === 'POST') {
+      // MARK NOTIFICATIONS AS READ (persists in Supabase notifications table)
+      if (action === 'mark_notifications_read') {
+        const rawUserId = req.body?.userId || req.body?.user_id || req.headers['x-user-id'] || req.headers['x-steam-id'];
+        const rawIds = req.body?.notificationIds || req.body?.ids || (req.body?.notificationId ? [req.body.notificationId] : []);
+
+        if (!rawUserId || typeof rawUserId !== 'string' || !rawUserId.trim()) {
+          return res.status(401).json({ error: 'Unauthorized: Missing user ID' });
+        }
+
+        if (!Array.isArray(rawIds) || rawIds.length === 0) {
+          return res.status(400).json({ error: 'No notification IDs provided' });
+        }
+
+        const sanitizedIds = Array.from(
+          new Set(
+            rawIds
+              .filter((v: any) => typeof v === 'string' || typeof v === 'number')
+              .map((v: any) => String(v).trim())
+              .filter((v: string) => v.length > 0 && v.length <= 128)
+          )
+        ).slice(0, 100);
+
+        if (sanitizedIds.length === 0) {
+          return res.status(400).json({ error: 'Invalid notification IDs' });
+        }
+
+        const trimmedUid = rawUserId.trim();
+        const cleanUid = trimmedUid.startsWith('discord_') ? trimmedUid.replace('discord_', '') : trimmedUid;
+        const candidateIds = new Set<string>([trimmedUid, cleanUid, `discord_${cleanUid}`]);
+
+        // Also include any additional user IDs passed from profile lookup
+        if (supabase) {
+          try {
+            const orParts = [
+              `steamid.eq.${trimmedUid}`,
+              `steamid.eq.discord_${cleanUid}`,
+              `discord_id.eq.${cleanUid}`
+            ];
+            if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(trimmedUid)) {
+              orParts.push(`id.eq.${trimmedUid}`);
+            }
+            const { data: profiles } = await supabase
+              .from('profiles')
+              .select('id, steamid, discord_id')
+              .or(orParts.join(','));
+            (profiles || []).forEach((p: any) => {
+              if (p.id) candidateIds.add(String(p.id));
+              if (p.steamid) candidateIds.add(String(p.steamid));
+              if (p.discord_id) {
+                const cd = String(p.discord_id).replace('discord_', '');
+                candidateIds.add(cd);
+                candidateIds.add(`discord_${cd}`);
+              }
+            });
+          } catch {
+            // ignore profile expansion error
+          }
+        }
+
+        const candidateArr = Array.from(candidateIds);
+        let markedCount = 0;
+
+        // Only send valid DB IDs (UUID or numeric) to Supabase notifications table to avoid type cast errors
+        const dbNotificationIds = sanitizedIds.filter((nid) =>
+          /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(nid) || /^\d+$/.test(nid)
+        );
+
+        if (supabase && dbNotificationIds.length > 0) {
+          try {
+            const { data: updatedRows, error: updateErr } = await supabase
+              .from('notifications')
+              .update({ read: true })
+              .in('id', dbNotificationIds)
+              .in('user_id', candidateArr)
+              .select('id');
+
+            if (!updateErr && Array.isArray(updatedRows)) {
+              markedCount += updatedRows.length;
+            }
+          } catch (err) {
+            console.warn('Could not persist notification read status in Supabase:', err);
+          }
+        }
+
+        // Also update in-memory fallback notifications scoped to the caller
+        memoryNotifications.forEach((n: any) => {
+          if (sanitizedIds.includes(String(n.id)) && candidateArr.includes(String(n.user_id))) {
+            n.read = true;
+            n.is_read = true;
+            markedCount++;
+          }
+        });
+
+        return res.status(200).json({ success: true, markedCount });
+      }
+
       // SUBMIT SCREENSHOT (+pts to user's team)
       if (action === 'submit') {
         const { userId, userName, userAvatar, userTeam, imageUrl, caption, gameName, isSpoiler, isSelected } = req.body;

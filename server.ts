@@ -4225,7 +4225,7 @@ async function createServer() {
 
   app.get('/api/submissions', async (req, res) => {
     const action = req.query.action;
-    const isSteamStatsRequest = action === 'steam-stats' || action === 'user-game-stats' || !!req.query.appId || !!req.query.steamAppId;
+    const isSteamStatsRequest = action !== 'previous-game-stats' && (action === 'steam-stats' || action === 'user-game-stats' || !!req.query.appId || !!req.query.steamAppId);
     if (isSteamStatsRequest) {
       return handleSteamUserStats(req, res);
     }
@@ -4234,6 +4234,132 @@ async function createServer() {
     const currentUser = await getAuthUser(req, supabase);
     if (!currentUser) {
       return res.status(401).json({ error: 'Unauthorized: Please log in first.' });
+    }
+
+    if (action === 'previous-game-stats') {
+      if (!supabase) return res.json({ found: false });
+      try {
+        const primaryId = String(currentUser.steamid || currentUser.id || currentUser.steam_id || currentUser.discord_id || '');
+        const candidateIds = new Set<string>();
+        if (primaryId) candidateIds.add(primaryId);
+        if (currentUser.id) candidateIds.add(String(currentUser.id));
+        if (currentUser.steamid) candidateIds.add(String(currentUser.steamid));
+        if (currentUser.steam_id) candidateIds.add(String(currentUser.steam_id));
+        if (currentUser.discord_id) {
+          const cleanD = String(currentUser.discord_id).replace('discord_', '');
+          candidateIds.add(cleanD);
+          candidateIds.add(`discord_${cleanD}`);
+        }
+
+        if (primaryId) {
+          const { data: pData } = await supabase
+            .from('profiles')
+            .select('id, steamid, discord_id')
+            .or(buildProfileOrFilter(primaryId));
+          (pData || []).forEach((p: any) => {
+            if (p.id) candidateIds.add(String(p.id));
+            if (p.steamid) candidateIds.add(String(p.steamid));
+            if (p.discord_id) {
+              const cleanD = String(p.discord_id).replace('discord_', '');
+              candidateIds.add(cleanD);
+              candidateIds.add(`discord_${cleanD}`);
+            }
+          });
+        }
+
+        const steamAppIdParam = req.query.steamAppId || req.query.steam_appid || req.query.appId;
+        const gameIdParam = req.query.gameId || req.query.game_id;
+        const gameTitleParam = String(req.query.gameTitle || req.query.title || '').trim();
+        const excludeEventIdParam = String(req.query.excludeEventId || '').trim();
+
+        const targetAppId = steamAppIdParam && !isNaN(Number(steamAppIdParam)) ? Number(steamAppIdParam) : null;
+        const targetGameId = gameIdParam ? String(gameIdParam).trim() : '';
+        const normalizeGameName = (name: string) =>
+          String(name || '')
+            .toLowerCase()
+            .replace(/[™®©]/g, '')
+            .replace(/[^a-z0-9]+/g, ' ')
+            .trim();
+        const normalizedTargetTitle = normalizeGameName(gameTitleParam);
+
+        const [{ data: activeEvt }, { data: allEvents }, { data: userSubs, error: subsErr }] = await Promise.all([
+          supabase.from('events').select('id').eq('is_active', true).maybeSingle(),
+          supabase.from('events').select('id, title, start_date, is_active'),
+          supabase
+            .from('submissions')
+            .select('*')
+            .in('user_id', Array.from(candidateIds))
+            .order('created_at', { ascending: false })
+        ]);
+
+        if (subsErr) throw subsErr;
+
+        const excludeEvtId = excludeEventIdParam || (activeEvt?.id ? String(activeEvt.id) : '');
+        const eventMap = new Map<string, any>();
+        (allEvents || []).forEach((e: any) => {
+          if (e?.id) eventMap.set(String(e.id), e);
+        });
+
+        const matchingPastSub = (userSubs || []).find((s: any) => {
+          if (!s) return false;
+          if (excludeEvtId && s.event_id && String(s.event_id) === excludeEvtId) return false;
+          const pLower = String(s.platform || '').toLowerCase();
+          const gLower = String(s.game_name || '').toLowerCase();
+          if (
+            pLower.includes('screenshot') ||
+            pLower.includes('bingo') ||
+            pLower === 'system' ||
+            gLower === 'screenshot points' ||
+            gLower === 'bingo points' ||
+            gLower === 'team award' ||
+            gLower === 'event update'
+          ) {
+            return false;
+          }
+
+          const appMatch = targetAppId !== null && s.steam_appid && Number(s.steam_appid) === targetAppId;
+          const gameIdMatch = Boolean(targetGameId && s.game_id && String(s.game_id) === targetGameId);
+          const titleMatch = Boolean(normalizedTargetTitle && normalizeGameName(s.game_name) === normalizedTargetTitle);
+          if (!appMatch && !gameIdMatch && !titleMatch) return false;
+
+          const endingHours = s.hours_after !== undefined && s.hours_after !== null && Number(s.hours_after) > 0
+            ? Number(s.hours_after)
+            : Number(s.hours_during ?? s.hours_before ?? 0);
+          const endingAch = s.achievements_after !== undefined && s.achievements_after !== null && Number(s.achievements_after) > 0
+            ? Number(s.achievements_after)
+            : (Number(s.achievements_before || 0) + Number(s.achievements_during || 0));
+
+          return endingHours > 0 || endingAch > 0;
+        });
+
+        if (!matchingPastSub) {
+          return res.json({ found: false });
+        }
+
+        const endingHours = matchingPastSub.hours_after !== undefined && matchingPastSub.hours_after !== null && Number(matchingPastSub.hours_after) > 0
+          ? parseFloat(Number(matchingPastSub.hours_after).toFixed(1))
+          : parseFloat(Number(matchingPastSub.hours_during ?? matchingPastSub.hours_before ?? 0).toFixed(1));
+        const endingAchievements = matchingPastSub.achievements_after !== undefined && matchingPastSub.achievements_after !== null && Number(matchingPastSub.achievements_after) > 0
+          ? Math.round(Number(matchingPastSub.achievements_after))
+          : Math.round(Number(matchingPastSub.achievements_before || 0) + Number(matchingPastSub.achievements_during || 0));
+
+        const matchedEvent = matchingPastSub.event_id ? eventMap.get(String(matchingPastSub.event_id)) : null;
+
+        return res.json({
+          found: true,
+          submissionId: matchingPastSub.id,
+          eventId: matchingPastSub.event_id || null,
+          eventTitle: matchedEvent?.title || 'Previous Event',
+          gameName: matchingPastSub.game_name,
+          endingHours,
+          endingAchievements,
+          completionStatus: matchingPastSub.completion_status || 'unfinished',
+          createdAt: matchingPastSub.created_at
+        });
+      } catch (err) {
+        console.error('Failed to look up previous game stats:', err);
+        return res.status(500).json({ error: 'Failed to look up previous game stats' });
+      }
     }
 
     const { userId: targetUserId } = req.query;

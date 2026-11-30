@@ -119,13 +119,94 @@ export default async function handler(req: Request, res: Response) {
       });
     }
 
+    // 3. Fetch verified admin bonus point adjustments across all events for this user
+    let bonusAdjustments: any[] = [];
+    try {
+      const [{ data: subBonuses }, { data: tblAdjs }] = await Promise.all([
+        supabase
+          .from('submissions')
+          .select('id, user_id, game_name, platform, notes, points, calculated_score, status, event_id, created_at')
+          .in('user_id', candidateKeys)
+          .order('created_at', { ascending: false }),
+        supabase
+          .from('team_adjustments')
+          .select('*')
+          .in('user_id', candidateKeys)
+          .order('created_at', { ascending: false })
+      ]);
+
+      const bonusFromSubs = (subBonuses || [])
+        .filter((s: any) => {
+          const isVerified = s.status === 'verified' || s.status === 'approved' || !s.status;
+          if (!isVerified) return false;
+          const gName = String(s.game_name || '').toLowerCase().trim();
+          const plat = String(s.platform || '').toLowerCase().trim();
+          const notesStr = String(s.notes || '').toLowerCase();
+          if (notesStr.includes('screenshotid') || plat === 'screenshot event') return false;
+          return (
+            gName === 'screenshot points' ||
+            gName === 'bingo points' ||
+            gName === 'admin adjustment' ||
+            gName === 'team award' ||
+            plat === 'screenshot points' ||
+            plat === 'bingo points' ||
+            plat === 'admin adjustment' ||
+            plat === 'team adjustment'
+          );
+        })
+        .map((s: any) => ({
+          id: s.id,
+          source: 'submissions',
+          type: s.game_name || s.platform || 'Admin Adjustment',
+          platform: s.platform || s.game_name || 'Admin Adjustment',
+          description: String(s.notes || 'Admin Adjustment').replace(/__META_START__.*?__META_END__/g, '').replace(/<!--META:.*?-->/g, '').trim() || 'Admin Adjustment',
+          points: Math.round(Number(s.points !== undefined && s.points !== null ? s.points : s.calculated_score) || 0),
+          event_id: s.event_id || null,
+          created_at: s.created_at
+        }));
+
+      const bonusFromTable = (tblAdjs || [])
+        .filter((a: any) => !String(a.user_id || '').startsWith('team_pts_'))
+        .map((a: any) => ({
+          id: a.id,
+          source: 'team_adjustments',
+          type: a.type || a.adjustment_type || 'Admin Adjustment',
+          platform: a.type || 'Admin Adjustment',
+          description: String(a.reason || a.notes || 'Admin Adjustment').trim(),
+          points: Math.round(Number(a.points) || 0),
+          event_id: a.event_id || null,
+          created_at: a.created_at
+        }));
+
+      // Deduplicate if an admin action wrote identical rows to both tables
+      bonusAdjustments = [...bonusFromSubs];
+      for (const item of bonusFromTable) {
+        const isDuplicate = bonusAdjustments.some((existing) => {
+          if (String(existing.id) === String(item.id)) return true;
+          const samePts = existing.points === item.points;
+          const sameEvent = String(existing.event_id || '') === String(item.event_id || '');
+          const sameDesc = existing.description.toLowerCase() === item.description.toLowerCase();
+          const timeDiff = Math.abs(new Date(existing.created_at || 0).getTime() - new Date(item.created_at || 0).getTime());
+          return samePts && sameEvent && sameDesc && timeDiff < 15000;
+        });
+        if (!isDuplicate) {
+          bonusAdjustments.push(item);
+        }
+      }
+
+      bonusAdjustments.sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
+    } catch (bonusErr) {
+      console.warn('api/me bonusAdjustments fetch warning:', bonusErr);
+    }
+
     return res.status(200).json({
       ...profile,
       team: activeTeam,
       points: activePoints,
       eventTeams,
       activeEventId: activeEvent?.id || null,
-      isSubmissionOpen
+      isSubmissionOpen,
+      bonusAdjustments
     });
 
   } catch (err: any) {

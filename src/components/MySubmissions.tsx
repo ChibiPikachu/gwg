@@ -609,25 +609,145 @@ export default function MySubmissions() {
   };
 
   const [hltbInfo, setHltbInfo] = React.useState<any>(null);
+  const [previousGameMatch, setPreviousGameMatch] = React.useState<{
+    eventTitle: string;
+    endingHours: number;
+    endingAchievements: number;
+    gameName: string;
+    submissionId?: string;
+  } | null>(null);
+  const [previousStatsDismissed, setPreviousStatsDismissed] = React.useState(false);
+  const [previousStatsLoadedMsg, setPreviousStatsLoadedMsg] = React.useState<string | null>(null);
 
-  // Fetch HLTB when game is selected
+  // Fetch HLTB and check previous event submissions when a game is selected
   React.useEffect(() => {
     setHltbInfo(null);
     setSyncResult(null);
-    if (selectedGame) {
-      fetch(`/api/hltb/${encodeURIComponent(selectedGame.title)}`)
-        .then(async r => {
-          if (r.ok && r.headers.get('content-type')?.includes('application/json')) {
-            return r.json();
-          }
-          return null;
-        })
-        .then(data => {
-          if (data) setHltbInfo(data);
-        })
-        .catch(() => {});
+    setPreviousGameMatch(null);
+    setPreviousStatsDismissed(false);
+    setPreviousStatsLoadedMsg(null);
+
+    if (!selectedGame) return;
+
+    fetch(`/api/hltb/${encodeURIComponent(selectedGame.title)}`)
+      .then(async r => {
+        if (r.ok && r.headers.get('content-type')?.includes('application/json')) {
+          return r.json();
+        }
+        return null;
+      })
+      .then(data => {
+        if (data) setHltbInfo(data);
+      })
+      .catch(() => {});
+
+    // Only prompt to import previous event stats when creating a new submission (not editing an existing one)
+    if (editingId) return;
+
+    const normalizeTitle = (name: string) =>
+      String(name || '')
+        .toLowerCase()
+        .replace(/[™®©]/g, '')
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim();
+
+    const targetAppId = selectedGame.steam_appid || selectedGame.steamAppId
+      ? Number(selectedGame.steam_appid || selectedGame.steamAppId)
+      : (String(selectedGame.id || '').startsWith('steam_')
+          ? Number(String(selectedGame.id).replace('steam_', ''))
+          : null);
+    const targetGameId = selectedGame.id ? String(selectedGame.id) : '';
+    const targetNormTitle = normalizeTitle(selectedGame.title || '');
+    const activeEvtId = activeEvent?.id ? String(activeEvent.id) : null;
+
+    // 1. Check already-loaded user submissions across all past events (sorted newest first)
+    const pastCandidates = (submissions || [])
+      .filter((s: any) => {
+        if (!s) return false;
+        if (activeEvtId && s.event_id && String(s.event_id) === activeEvtId) return false;
+        if (isScreenshotEntry(s)) return false;
+        const pLower = String(s.platform || '').toLowerCase();
+        const gLower = String(s.game_name || '').toLowerCase();
+        if (
+          pLower === 'system' ||
+          pLower.includes('bingo') ||
+          gLower === 'bingo points' ||
+          gLower === 'screenshot points' ||
+          gLower === 'team award' ||
+          gLower === 'event update'
+        ) {
+          return false;
+        }
+        const appMatch = targetAppId && !isNaN(targetAppId) && s.steam_appid && Number(s.steam_appid) === targetAppId;
+        const idMatch = Boolean(targetGameId && s.game_id && String(s.game_id) === targetGameId);
+        const titleMatch = Boolean(targetNormTitle && normalizeTitle(s.game_name) === targetNormTitle);
+        return appMatch || idMatch || titleMatch;
+      })
+      .sort((a: any, b: any) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
+
+    const localMatch = pastCandidates.find((s: any) => {
+      const hrs = s.hours_after !== undefined && s.hours_after !== null && Number(s.hours_after) > 0
+        ? Number(s.hours_after)
+        : Number(s.hours_during ?? s.hours_before ?? 0);
+      const achs = s.achievements_after !== undefined && s.achievements_after !== null && Number(s.achievements_after) > 0
+        ? Number(s.achievements_after)
+        : (Number(s.achievements_before || 0) + Number(s.achievements_during || 0));
+      return hrs > 0 || achs > 0;
+    });
+
+    if (localMatch) {
+      const endingHours = localMatch.hours_after !== undefined && localMatch.hours_after !== null && Number(localMatch.hours_after) > 0
+        ? parseFloat(Number(localMatch.hours_after).toFixed(1))
+        : parseFloat(Number(localMatch.hours_during ?? localMatch.hours_before ?? 0).toFixed(1));
+      const endingAchievements = localMatch.achievements_after !== undefined && localMatch.achievements_after !== null && Number(localMatch.achievements_after) > 0
+        ? Math.round(Number(localMatch.achievements_after))
+        : Math.round(Number(localMatch.achievements_before || 0) + Number(localMatch.achievements_during || 0));
+      const matchedEvent = localMatch.event_id
+        ? events.find((e: any) => String(e.id) === String(localMatch.event_id))
+        : null;
+
+      setPreviousGameMatch({
+        eventTitle: matchedEvent?.title || 'Previous Event',
+        endingHours,
+        endingAchievements,
+        gameName: localMatch.game_name || selectedGame.title,
+        submissionId: localMatch.id
+      });
+      return;
     }
-  }, [selectedGame]);
+
+    // 2. Fallback: query backend historical lookup endpoint
+    let cancelled = false;
+    const params = new URLSearchParams();
+    params.set('action', 'previous-game-stats');
+    if (targetAppId && !isNaN(targetAppId)) params.set('steamAppId', String(targetAppId));
+    if (targetGameId) params.set('gameId', targetGameId);
+    if (selectedGame.title) params.set('gameTitle', selectedGame.title);
+    if (activeEvtId) params.set('excludeEventId', activeEvtId);
+
+    fetch(`/api/submissions?${params.toString()}`, { headers: getAuthHeaders() })
+      .then(async (res) => {
+        if (!res.ok || !res.headers.get('content-type')?.includes('application/json')) return null;
+        return res.json();
+      })
+      .then((data) => {
+        if (cancelled || !data?.found) return;
+        if (Number(data.endingHours) > 0 || Number(data.endingAchievements) > 0) {
+          setPreviousGameMatch({
+            eventTitle: data.eventTitle || 'Previous Event',
+            endingHours: Number(data.endingHours || 0),
+            endingAchievements: Number(data.endingAchievements || 0),
+            gameName: data.gameName || selectedGame.title,
+            submissionId: data.submissionId
+          });
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedGame, editingId, submissions, events, activeEvent, getAuthHeaders]);
 
   const handleSyncSteamStats = async () => {
     if (!selectedGame) return;
@@ -1086,6 +1206,51 @@ export default function MySubmissions() {
                       </div>
                     </div>
                   </div>
+
+                  {/* Previous Event Submission Auto-Fill Prompt */}
+                  {!editingId && previousGameMatch && !previousStatsDismissed && (
+                    <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-3 animate-in fade-in slide-in-from-top-2 duration-200">
+                      <div className="flex items-start gap-2.5">
+                        <History size={18} className="text-amber-500 dark:text-amber-400 shrink-0 mt-0.5" />
+                        <p className="text-xs font-bold leading-relaxed dark:text-amber-200 text-amber-900">
+                          Game found as previous event submission (Event: <span className="underline">{previousGameMatch.eventTitle}</span> — <span className="font-mono">{previousGameMatch.endingHours} hrs</span>, <span className="font-mono">{previousGameMatch.endingAchievements} achievements</span>). Do you wish to load the hours and achievements?
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 pl-6">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFormData(prev => ({
+                              ...prev,
+                              hoursBefore: String(previousGameMatch.endingHours),
+                              achievementsBefore: String(previousGameMatch.endingAchievements)
+                            }));
+                            setPreviousStatsLoadedMsg(
+                              `Loaded ${previousGameMatch.endingHours} hrs and ${previousGameMatch.endingAchievements} achievements from ${previousGameMatch.eventTitle} into Starting (Before) fields.`
+                            );
+                            setPreviousStatsDismissed(true);
+                          }}
+                          className="px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-black text-xs transition-all shadow-sm cursor-pointer"
+                        >
+                          Yes, Load Stats
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPreviousStatsDismissed(true)}
+                          className="px-3.5 py-1.5 rounded-xl dark:bg-white/10 bg-black/5 hover:dark:bg-white/15 hover:bg-black/10 dark:text-white/80 text-slate-700 font-bold text-xs transition-all cursor-pointer"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {previousStatsLoadedMsg && (
+                    <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-emerald-600 dark:text-emerald-400 text-xs font-bold flex items-center gap-2 animate-in fade-in duration-200">
+                      <CheckCircle2 size={15} className="shrink-0" />
+                      <span>{previousStatsLoadedMsg}</span>
+                    </div>
+                  )}
 
                     <div className="grid grid-cols-2 gap-x-4 gap-y-6">
                     <div className="col-span-2 space-y-2">

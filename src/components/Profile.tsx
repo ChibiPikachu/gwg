@@ -1,11 +1,45 @@
 import React, { useState } from 'react';
 import { useAuth } from '@/components/AuthProvider';
 import { supabase, isSupabaseConfigured, buildProfileOrFilter } from '@/lib/supabase';
-import { Shield, Trophy, Edit2, Check, ExternalLink, Gamepad2, History, Clock, CheckCircle2, AlertCircle, XCircle, Skull, Search, X, Filter, Bell, MessageSquare, Camera } from 'lucide-react';
+import { Shield, Trophy, Edit2, Check, ExternalLink, Gamepad2, History, Clock, CheckCircle2, AlertCircle, XCircle, Skull, Search, X, Filter, Bell, MessageSquare, Camera, Sparkles, Award } from 'lucide-react';
 import { cn, parseEventNumber } from '@/lib/utils';
 import { Team, TEAM_COLORS } from '@/types';
 
 export { parseEventNumber };
+
+const cleanAdjustmentDescription = (raw?: string | null): string => {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw
+    .replace(/__META_START__.*?__META_END__/g, '')
+    .replace(/<!--META:.*?-->/g, '')
+    .trim();
+};
+
+const isAdminBonusSubmission = (s: any): boolean => {
+  if (!s) return false;
+  const uid = String(s.user_id || '').trim();
+  if (uid === 'system_notification' || uid.startsWith('team_pts_')) return false;
+  const gName = String(s.game_name || '').toLowerCase().trim();
+  const plat = String(s.platform || '').toLowerCase().trim();
+  const notesStr = String(s.notes || '').toLowerCase();
+
+  // Automated screenshot contest submission points belong to the contest photo bucket, not manual admin bonus adjustments
+  if (notesStr.includes('screenshotid') || plat === 'screenshot event' || gName.includes('screenshot contest submission') || gName === 'screenshot submission') {
+    return false;
+  }
+
+  return (
+    gName === 'screenshot points' ||
+    gName === 'bingo points' ||
+    gName === 'admin adjustment' ||
+    gName === 'team award' ||
+    plat === 'screenshot points' ||
+    plat === 'bingo points' ||
+    plat === 'admin adjustment' ||
+    plat === 'team adjustment' ||
+    plat === 'system'
+  );
+};
 
 const getEventSnapshot = (evt: any) => {
   if (!evt) return null;
@@ -173,7 +207,8 @@ export default function Profile({ steamId }: { steamId?: string }) {
       });
       return (
         isOwner &&
-        s.game_name !== 'Event Update' && 
+        !isAdminBonusSubmission(s) &&
+        s.game_name !== 'Event Update' &&
         s.game_name !== 'Bingo Points' &&
         s.game_name !== 'Team Award' &&
         s.platform !== 'System' &&
@@ -239,6 +274,137 @@ export default function Profile({ steamId }: { steamId?: string }) {
 
     return [...regularGameSubs, ...consolidatedScreenshotSubs];
   }, [submissions, isOwnProfile, currentUser, steamId, targetUser, screenshotContestSubs, screenshotContestEvent, activeEvent, events, sortedEvents]);
+
+  const userBonusAdjustments = React.useMemo(() => {
+    const candidateOwnerIds = isOwnProfile
+      ? [currentUser?.steamId, currentUser?.uid, currentUser?.discordId, currentUser?.discordId ? `discord_${currentUser.discordId}` : null, currentUser?.id].filter(Boolean).map(String)
+      : [steamId, targetUser?.steamId, targetUser?.steamid, targetUser?.discordId, targetUser?.discord_id, targetUser?.discordId ? `discord_${targetUser.discordId}` : null, targetUser?.discord_id ? `discord_${targetUser.discord_id}` : null, targetUser?.id, targetUser?.uid].filter(Boolean).map(String);
+
+    const matchesOwnerId = (rawUid: any) => {
+      const sUid = String(rawUid || '').trim();
+      if (!sUid || sUid === 'system_notification' || sUid.startsWith('team_pts_')) return false;
+      if (candidateOwnerIds.length === 0) return true;
+      const sClean = sUid.startsWith('discord_') ? sUid.replace('discord_', '') : sUid;
+      return candidateOwnerIds.some(cid => {
+        const cStr = String(cid).trim();
+        const cClean = cStr.startsWith('discord_') ? cStr.replace('discord_', '') : cStr;
+        return sUid === cStr || sClean === cClean;
+      });
+    };
+
+    const bonusItems: Array<{
+      id: string;
+      badgeLabel: string;
+      badgeCategory: 'screenshot' | 'bingo' | 'team' | 'admin';
+      description: string;
+      points: number;
+      event_id: string | null;
+      event_number?: number;
+      created_at: string;
+    }> = [];
+
+    (submissions || []).forEach((s: any) => {
+      if (!matchesOwnerId(s.user_id || s.steamid)) return;
+      if (!isAdminBonusSubmission(s)) return;
+      const isVerified = s.status === 'verified' || s.status === 'approved' || !s.status;
+      if (!isVerified) return;
+
+      const pts = Math.round(Number(s.points !== undefined && s.points !== null ? s.points : s.calculated_score) || 0);
+      const gLower = String(s.game_name || '').toLowerCase();
+      const pLower = String(s.platform || '').toLowerCase();
+
+      let badgeLabel = 'Admin Adjustment';
+      let badgeCategory: 'screenshot' | 'bingo' | 'team' | 'admin' = 'admin';
+      if (gLower.includes('screenshot') || pLower.includes('screenshot')) {
+        badgeLabel = 'Screenshot Submission Bonus';
+        badgeCategory = 'screenshot';
+      } else if (gLower.includes('bingo') || pLower.includes('bingo')) {
+        badgeLabel = 'Bingo Points';
+        badgeCategory = 'bingo';
+      } else if (gLower.includes('team award') || pLower.includes('team')) {
+        badgeLabel = 'Team Award';
+        badgeCategory = 'team';
+      }
+
+      const desc = cleanAdjustmentDescription(s.notes || s.reason) || 'Admin Bonus Adjustment';
+
+      bonusItems.push({
+        id: String(s.id),
+        badgeLabel,
+        badgeCategory,
+        description: desc,
+        points: pts,
+        event_id: s.event_id ? String(s.event_id) : null,
+        event_number: s.event_number ? Number(s.event_number) : undefined,
+        created_at: s.created_at || new Date().toISOString()
+      });
+    });
+
+    (userAdjustments || []).forEach((a: any) => {
+      if (!matchesOwnerId(a.user_id || a.userId)) return;
+      const pts = Math.round(Number(a.points !== undefined && a.points !== null ? a.points : a.calculated_score) || 0);
+      const typeStr = String(a.type || a.adjustment_type || a.game_name || a.platform || '').toLowerCase();
+      const desc = cleanAdjustmentDescription(a.reason || a.notes) || 'Admin Bonus Adjustment';
+      const evtId = a.event_id ? String(a.event_id) : null;
+      const createdAt = a.created_at || new Date().toISOString();
+
+      // Deduplicate if the same bonus adjustment was inserted into both submissions and team_adjustments
+      const isDup = bonusItems.some((existing) => {
+        if (existing.id === String(a.id)) return true;
+        const samePts = existing.points === pts;
+        const sameEvt = String(existing.event_id || '') === String(evtId || '');
+        const sameDesc = existing.description.toLowerCase() === desc.toLowerCase();
+        const timeDiff = Math.abs(new Date(existing.created_at).getTime() - new Date(createdAt).getTime());
+        return samePts && sameEvt && sameDesc && timeDiff < 15000;
+      });
+      if (isDup) return;
+
+      let badgeLabel = 'Admin Adjustment';
+      let badgeCategory: 'screenshot' | 'bingo' | 'team' | 'admin' = 'admin';
+      if (typeStr.includes('screenshot')) {
+        badgeLabel = 'Screenshot Submission Bonus';
+        badgeCategory = 'screenshot';
+      } else if (typeStr.includes('bingo')) {
+        badgeLabel = 'Bingo Points';
+        badgeCategory = 'bingo';
+      } else if (typeStr.includes('team')) {
+        badgeLabel = 'Team Award';
+        badgeCategory = 'team';
+      }
+
+      bonusItems.push({
+        id: String(a.id || `adj_${bonusItems.length}`),
+        badgeLabel,
+        badgeCategory,
+        description: desc,
+        points: pts,
+        event_id: evtId,
+        event_number: a.event_number ? Number(a.event_number) : undefined,
+        created_at: createdAt
+      });
+    });
+
+    bonusItems.sort((a, b) => new Date(b.created_at || 0).getTime() - new Date(a.created_at || 0).getTime());
+    return bonusItems;
+  }, [submissions, userAdjustments, isOwnProfile, currentUser, steamId, targetUser]);
+
+  const filteredBonusAdjustments = React.useMemo(() => {
+    if (selectedEventId === 'all') return userBonusAdjustments;
+    const targetEvt = (events || []).find((e: any) => e.id === selectedEventId);
+    const targetEvtNum = targetEvt ? parseEventNumber(targetEvt) : null;
+    return userBonusAdjustments.filter((adj) => {
+      if (adj.event_id) {
+        if (String(adj.event_id) === String(selectedEventId)) return true;
+        const adjEvt = events.find((e: any) => String(e.id) === String(adj.event_id));
+        if (adjEvt && targetEvtNum && parseEventNumber(adjEvt) === targetEvtNum) return true;
+        return false;
+      }
+      if (adj.event_number && targetEvtNum) {
+        return Number(adj.event_number) === targetEvtNum;
+      }
+      return Boolean(targetEvt?.is_active || targetEvt?.isActive);
+    });
+  }, [userBonusAdjustments, selectedEventId, events]);
 
   const filteredSubmissions = React.useMemo(() => {
     return userGameSubmissions.filter((s: any) => {
@@ -370,11 +536,22 @@ export default function Profile({ steamId }: { steamId?: string }) {
         if (currentUser?.discordId) headers['x-discord-id'] = currentUser.discordId;
         if (currentUser?.uid) headers['x-user-id'] = currentUser.uid;
 
-        const res = await fetch(`/api/submissions?userId=${primaryId}`, { headers });
-        const contentType = res.headers.get('content-type');
-        if (res.ok && contentType && contentType.includes('application/json')) {
-          const data = await res.json();
+        const [subRes, adjRes] = await Promise.all([
+          fetch(`/api/submissions?userId=${encodeURIComponent(primaryId)}&includeAdjustments=true`, { headers }),
+          fetch('/api/team-adjustments?all=true', { headers }).catch(() => null)
+        ]);
+
+        const contentType = subRes.headers.get('content-type');
+        if (subRes.ok && contentType && contentType.includes('application/json')) {
+          const data = await subRes.json();
           setSubmissions(Array.isArray(data) ? data : []);
+        }
+
+        if (adjRes && adjRes.ok && adjRes.headers.get('content-type')?.includes('application/json')) {
+          const adjData = await adjRes.json();
+          if (Array.isArray(adjData)) {
+            setUserAdjustments(adjData);
+          }
         }
       } catch (err) {
         console.warn('Failed to fetch submissions:', err);
@@ -547,7 +724,12 @@ export default function Profile({ steamId }: { steamId?: string }) {
   React.useEffect(() => {
     const handleTeamUpdate = (e: any) => {
       const detail = e?.detail;
-      const targetId = detail?.targetSteamId;
+      const targetIds: string[] = detail
+        ? (Array.isArray(detail.targetSteamIds)
+            ? detail.targetSteamIds.map(String)
+            : (detail.targetSteamId ? [String(detail.targetSteamId)] : []))
+        : [];
+
       const candidateOwnerIds = [
         steamId,
         targetUser?.steamId,
@@ -559,10 +741,12 @@ export default function Profile({ steamId }: { steamId?: string }) {
         currentUser?.discordId
       ].filter(Boolean).map(String);
 
-      const matchesTarget = !targetId || candidateOwnerIds.some(cid => {
+      const matchesTarget = targetIds.length === 0 || candidateOwnerIds.some(cid => {
         const clean = cid.replace('discord_', '');
-        const targetClean = String(targetId).replace('discord_', '');
-        return cid === targetId || clean === targetClean;
+        return targetIds.some(tid => {
+          const targetClean = tid.replace('discord_', '');
+          return cid === tid || clean === targetClean;
+        });
       });
 
       if (matchesTarget && detail?.team) {
@@ -600,6 +784,61 @@ export default function Profile({ steamId }: { steamId?: string }) {
                     effectiveUserTeam === 'green' ? 'bg-green-accent' : 
                     effectiveUserTeam === 'purple' ? 'bg-purple-accent' : 
                     effectiveUserTeam === 'red' ? 'bg-red-accent' : 'bg-white/10';
+
+  const teamAccent = (() => {
+    switch (effectiveUserTeam) {
+      case 'blue':
+        return {
+          pill: 'bg-sky-500/10 text-sky-600 dark:text-sky-400 border-sky-500/25',
+          iconBox: 'bg-sky-500/10 text-sky-500 dark:text-sky-400 border-sky-500/20',
+          hoverBorder: 'hover:border-sky-500/30',
+          pointsBadge: 'bg-sky-500/10 text-sky-600 dark:text-sky-400 border-sky-500/30',
+          text: 'text-sky-400',
+          ring: 'focus:ring-sky-500/50',
+          activePill: 'bg-sky-500 text-black font-black shadow-sm',
+        };
+      case 'green':
+        return {
+          pill: 'bg-green-500/10 text-green-600 dark:text-green-400 border-green-500/25',
+          iconBox: 'bg-green-500/10 text-green-500 dark:text-green-400 border-green-500/20',
+          hoverBorder: 'hover:border-green-500/30',
+          pointsBadge: 'bg-green-500/10 text-green-600 dark:text-green-400 border-green-500/30',
+          text: 'text-green-400',
+          ring: 'focus:ring-green-500/50',
+          activePill: 'bg-green-500 text-black font-black shadow-sm',
+        };
+      case 'purple':
+        return {
+          pill: 'bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/25',
+          iconBox: 'bg-purple-500/10 text-purple-500 dark:text-purple-400 border-purple-500/20',
+          hoverBorder: 'hover:border-purple-500/30',
+          pointsBadge: 'bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/30',
+          text: 'text-purple-400',
+          ring: 'focus:ring-purple-500/50',
+          activePill: 'bg-purple-500 text-white font-black shadow-sm',
+        };
+      case 'red':
+        return {
+          pill: 'bg-red-500/10 text-red-600 dark:text-red-400 border-red-500/25',
+          iconBox: 'bg-red-500/10 text-red-500 dark:text-red-400 border-red-500/20',
+          hoverBorder: 'hover:border-red-500/30',
+          pointsBadge: 'bg-red-500/10 text-red-600 dark:text-red-400 border-red-500/30',
+          text: 'text-red-400',
+          ring: 'focus:ring-red-500/50',
+          activePill: 'bg-red-500 text-white font-black shadow-sm',
+        };
+      default:
+        return {
+          pill: 'bg-slate-500/10 dark:bg-white/10 text-slate-700 dark:text-white/80 border-black/10 dark:border-white/20',
+          iconBox: 'bg-slate-500/10 dark:bg-white/10 text-slate-700 dark:text-white/80 border-black/10 dark:border-white/20',
+          hoverBorder: 'hover:border-black/20 dark:hover:border-white/30',
+          pointsBadge: 'bg-slate-50 dark:bg-zinc-900 border-black/10 dark:border-white/15 dark:text-white text-slate-800',
+          text: 'text-slate-700 dark:text-white',
+          ring: 'focus:ring-white/40',
+          activePill: 'bg-slate-800 dark:bg-white text-white dark:text-zinc-950 font-black shadow-sm',
+        };
+    }
+  })();
 
   const hasSurvivedMigration = (() => {
     if (!targetUser) return false;
@@ -691,24 +930,20 @@ export default function Profile({ steamId }: { steamId?: string }) {
       return acc + pts;
     }, 0);
 
-    const eventAdjustments = (userAdjustments || []).filter((a: any) => {
-      const adjUserId = String(a.user_id || a.userId || '');
-      if (adjUserId.startsWith('team_pts_')) return false;
-      const matchesOwner = candidateOwnerIds.includes(adjUserId);
-      if (!matchesOwner) return false;
-
+    const eventAdjustments = (userBonusAdjustments || []).filter((a: any) => {
       if (isAllEvents) return true;
       if (!targetEvt) return true;
 
       const targetEvtNum = parseEventNumber(targetEvt);
-      const matchesEvent = a.event_id 
-        ? (a.event_id === targetEvt.id || String(a.event_id) === String(targetEvt.id))
+      const adjEvt = a.event_id ? events.find((e: any) => String(e.id) === String(a.event_id)) : null;
+      const matchesEvent = a.event_id
+        ? (a.event_id === targetEvt.id || String(a.event_id) === String(targetEvt.id) || (adjEvt && parseEventNumber(adjEvt) === targetEvtNum))
         : (a.event_number ? Number(a.event_number) === targetEvtNum : Boolean(targetEvt.is_active));
       return matchesEvent;
     });
 
     const sumFromAdjustments = eventAdjustments.reduce((acc: number, a: any) => {
-      return acc + (Number(a.points || a.calculated_score || 0));
+      return acc + (Number(a.points || 0));
     }, 0);
 
     const calculatedTotal = sumFromSubmissions + sumFromAdjustments;
@@ -744,7 +979,7 @@ export default function Profile({ steamId }: { steamId?: string }) {
     }
 
     return calculatedTotal;
-  }, [displayedEvent, selectedEventId, submissions, userAdjustments, isOwnProfile, currentUser, steamId, targetUser, events]);
+  }, [displayedEvent, selectedEventId, userGameSubmissions, userBonusAdjustments, isOwnProfile, currentUser, steamId, targetUser, events]);
 
   const handleSave = async () => {
     if (!isOwnProfile) return;
@@ -891,7 +1126,7 @@ export default function Profile({ steamId }: { steamId?: string }) {
                               winner === 'blue' ? "text-sky-400" :
                               winner === 'green' ? "text-green-400" :
                               winner === 'purple' ? "text-purple-400" :
-                              winner === 'red' ? "text-red-400" : "text-purple-400"
+                              winner === 'red' ? "text-red-400" : teamAccent.text
                             )} />
                             <span>Event #{evtNum} Winner</span>
                           </span>
@@ -903,7 +1138,7 @@ export default function Profile({ steamId }: { steamId?: string }) {
                                 winner === 'blue' ? "text-sky-400" :
                                 winner === 'green' ? "text-green-400" :
                                 winner === 'purple' ? "text-purple-400" :
-                                winner === 'red' ? "text-red-400" : "text-purple-400"
+                                winner === 'red' ? "text-red-400" : teamAccent.text
                               )}>
                                 Event #{evtNum} Details
                               </div>
@@ -922,7 +1157,7 @@ export default function Profile({ steamId }: { steamId?: string }) {
                                   winner === 'blue' ? "text-sky-400" :
                                   winner === 'green' ? "text-green-400" :
                                   winner === 'purple' ? "text-purple-400" :
-                                  winner === 'red' ? "text-red-400" : "text-purple-400"
+                                  winner === 'red' ? "text-red-400" : teamAccent.text
                                 )}>{winner}</span>
                               </div>
                               <div className="flex items-center justify-between text-[10px] text-zinc-400 font-bold select-none mt-0.5">
@@ -1147,6 +1382,113 @@ export default function Profile({ steamId }: { steamId?: string }) {
           </div>
       </div>
 
+      {/* Bonus Points & Adjustments Section */}
+      {!loadingSubmissions && filteredBonusAdjustments.length > 0 && (
+        <section className="flex flex-col gap-4 animate-in fade-in duration-300">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div className="flex items-center gap-3">
+              <div className={cn("p-2 rounded-lg border", teamAccent.iconBox)}>
+                <Award size={20} />
+              </div>
+              <div>
+                <h2 className="text-xl md:text-2xl font-bold dark:text-white text-slate-800 leading-tight">
+                  Bonus Points and Adjustments
+                </h2>
+                <p className="text-[11px] opacity-50 dark:text-white text-slate-500">
+                  Bonus points awarded by admins, or adjustments to your score.
+                </p>
+              </div>
+            </div>
+            <div className={cn("px-3 py-1.5 rounded-xl border font-mono font-black text-xs uppercase tracking-wider", teamAccent.pill)}>
+              {hideUserScores
+                ? '— pts'
+                : `${filteredBonusAdjustments.reduce((sum, a) => sum + a.points, 0) >= 0 ? '+' : ''}${filteredBonusAdjustments.reduce((sum, a) => sum + a.points, 0)} pts total`}
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-2.5">
+            {filteredBonusAdjustments.map((adj) => {
+              const adjEvent = adj.event_id ? events.find((e: any) => String(e.id) === String(adj.event_id)) : null;
+              const isPositive = adj.points >= 0;
+
+              return (
+                <div
+                  key={adj.id}
+                  className={cn("p-4 dark:bg-[#111111] bg-white rounded-xl border border-black/5 dark:border-white/10 transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-sm", teamAccent.hoverBorder)}
+                >
+                  <div className="flex items-start gap-3 min-w-0 flex-1">
+                    <div
+                      className={cn(
+                        "w-10 h-10 rounded-xl flex items-center justify-center shrink-0 border",
+                        adj.badgeCategory === 'team'
+                          ? "bg-emerald-500/10 text-emerald-400 border-emerald-500/20"
+                          : teamAccent.iconBox
+                      )}
+                    >
+                      {adj.badgeCategory === 'screenshot' ? (
+                        <Camera size={18} />
+                      ) : adj.badgeCategory === 'bingo' ? (
+                        <Sparkles size={18} />
+                      ) : (
+                        <Award size={18} />
+                      )}
+                    </div>
+
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={cn(
+                            "px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider border",
+                            adj.badgeCategory === 'team'
+                              ? "bg-emerald-500/10 text-emerald-500 dark:text-emerald-400 border-emerald-500/20"
+                              : teamAccent.pill
+                          )}
+                        >
+                          {adj.badgeLabel}
+                        </span>
+
+                        {adjEvent && (
+                          <span className={cn("px-2 py-0.5 rounded-full border font-extrabold tracking-wider text-[9px] uppercase", teamAccent.pill)}>
+                            {adjEvent.title || `Event #${parseEventNumber(adjEvent)}`}
+                          </span>
+                        )}
+
+                        {adj.created_at && (
+                          <span className="text-[10px] opacity-45 font-mono dark:text-white text-slate-600">
+                            {new Date(adj.created_at).toLocaleDateString(undefined, {
+                              year: 'numeric',
+                              month: 'short',
+                              day: 'numeric'
+                            })}
+                          </span>
+                        )}
+                      </div>
+
+                      <p className="text-sm font-semibold dark:text-white/90 text-slate-800 break-words leading-snug">
+                        {adj.description}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-end shrink-0 pt-2 sm:pt-0 border-t sm:border-0 border-black/5 dark:border-white/5">
+                    <div
+                      className={cn(
+                        "px-3.5 py-1.5 rounded-xl text-xs font-mono font-black border uppercase tracking-wider shadow-inner text-center min-w-[78px]",
+                        isPositive
+                          ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border-emerald-500/25"
+                          : "bg-red-500/10 text-red-500 dark:text-red-400 border-red-500/25"
+                      )}
+                    >
+                      {hideUserScores ? '—' : `${isPositive ? '+' : ''}${adj.points} pts`}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* Submissions Section */}
       <section className="flex flex-col gap-6">
         <div className="flex items-center gap-3">
@@ -1213,12 +1555,7 @@ export default function Profile({ steamId }: { steamId?: string }) {
                       </span>
                     ) : (
                       <Trophy size={13} className={cn(
-                        isActiveTab
-                          ? targetUser.team === 'blue' ? "text-sky-400" :
-                            targetUser.team === 'green' ? "text-green-400" :
-                            targetUser.team === 'purple' ? "text-purple-400" :
-                            targetUser.team === 'red' ? "text-red-400" : "text-purple-400"
-                          : "text-slate-400"
+                        isActiveTab ? teamAccent.text : "text-slate-400"
                       )} />
                     )}
                     <span>Event #{parseEventNumber(evt)}</span>
@@ -1246,10 +1583,7 @@ export default function Profile({ steamId }: { steamId?: string }) {
                   placeholder="Search event submissions or platform..."
                   className={cn(
                     "w-full pl-9 pr-8 py-2 text-xs rounded-xl dark:bg-[#111111] bg-white border border-black/10 dark:border-white/10 focus:outline-none focus:ring-2 shadow-sm transition-all placeholder:opacity-40",
-                    targetUser.team === 'blue' ? "focus:ring-sky-500/50" :
-                    targetUser.team === 'green' ? "focus:ring-green-500/50" :
-                    targetUser.team === 'purple' ? "focus:ring-purple-500/50" :
-                    targetUser.team === 'red' ? "focus:ring-red-500/50" : "focus:ring-purple-500/50"
+                    teamAccent.ring
                   )}
                 />
                 {submissionSearchQuery && (
@@ -1272,10 +1606,7 @@ export default function Profile({ steamId }: { steamId?: string }) {
                     className={cn(
                       "px-2.5 py-1 rounded-lg capitalize transition-all",
                       submissionStatusFilter === st
-                        ? targetUser.team === 'blue' ? "bg-sky-500 text-black font-black shadow-sm" :
-                          targetUser.team === 'green' ? "bg-green-500 text-black font-black shadow-sm" :
-                          targetUser.team === 'purple' ? "bg-purple-500 text-white font-black shadow-sm" :
-                          targetUser.team === 'red' ? "bg-red-500 text-white font-black shadow-sm" : "bg-purple-500 text-white font-black shadow-sm"
+                        ? teamAccent.activePill
                         : "opacity-60 hover:opacity-100"
                     )}
                   >
@@ -1308,7 +1639,7 @@ export default function Profile({ steamId }: { steamId?: string }) {
                             Screenshot Points
                           </h3>
                           {selectedEventId === 'all' && subEvent && (
-                            <span className="px-2 py-0.5 rounded-full bg-purple-500/10 border border-purple-500/20 text-purple-400 font-extrabold tracking-wider text-[9px] uppercase shrink-0">
+                            <span className={cn("px-2 py-0.5 rounded-full border font-extrabold tracking-wider text-[9px] uppercase shrink-0", teamAccent.pill)}>
                               Event #{parseEventNumber(subEvent)}
                             </span>
                           )}
@@ -1318,7 +1649,7 @@ export default function Profile({ steamId }: { steamId?: string }) {
                           <span className="px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-500 dark:text-emerald-400 border border-emerald-500/20 uppercase font-black tracking-wider text-[9px] flex items-center gap-1 shadow-sm">
                             <CheckCircle2 size={10} /> Approved
                           </span>
-                          <div className="px-3 py-1.5 rounded-xl text-xs font-mono font-black border uppercase tracking-wider shadow-inner text-center shrink-0 min-w-[70px] bg-sky-500/10 text-sky-400 border-sky-500/30 dark:bg-sky-950/40 dark:text-sky-300 dark:border-sky-500/30">
+                          <div className={cn("px-3 py-1.5 rounded-xl text-xs font-mono font-black border uppercase tracking-wider shadow-inner text-center shrink-0 min-w-[70px]", teamAccent.pointsBadge)}>
                             +{hideUserScores ? '—' : (sub.points || 0)} pts
                           </div>
                         </div>
@@ -1369,7 +1700,7 @@ export default function Profile({ steamId }: { steamId?: string }) {
                             </span>
 
                             {selectedEventId === 'all' && subEvent && (
-                              <span className="px-2 py-0.5 rounded-full bg-purple-500/10 border border-purple-500/20 text-purple-400 font-extrabold tracking-wider text-[9px] uppercase">
+                              <span className={cn("px-2 py-0.5 rounded-full border font-extrabold tracking-wider text-[9px] uppercase", teamAccent.pill)}>
                                 Event #{parseEventNumber(subEvent)}
                               </span>
                             )}
@@ -1394,7 +1725,7 @@ export default function Profile({ steamId }: { steamId?: string }) {
                         {/* Tags container */}
                         <div className="flex items-center gap-1.5">
                           {sub.status === 'pending' && (
-                            <span className="px-2 py-1 rounded-full bg-amber-500/10 text-amber-500 dark:text-amber-400 border border-amber-500/20 uppercase font-black tracking-wider text-[9px] flex items-center gap-1 shadow-sm">
+                            <span className={cn("px-2 py-1 rounded-full border uppercase font-black tracking-wider text-[9px] flex items-center gap-1 shadow-sm", teamAccent.pill)}>
                               <Clock size={10} className="animate-pulse" /> Pending
                             </span>
                           )}
@@ -1412,18 +1743,14 @@ export default function Profile({ steamId }: { steamId?: string }) {
                             </span>
                           )}
 
-                          <span className="px-2 py-1 rounded-full bg-purple-500/10 text-purple-500 dark:text-purple-400 border border-purple-500/20 uppercase font-black tracking-wider text-[9px] shadow-sm">
+                          <span className={cn("px-2 py-1 rounded-full border uppercase font-black tracking-wider text-[9px] shadow-sm", teamAccent.pill)}>
                             {sub.completion_status || 'Beaten'}
                           </span>
                         </div>
 
                         {/* Points pill dynamically themed to user's team */}
                         {sub.status === 'verified' && (
-                          <div className={cn("px-3 py-1.5 rounded-xl text-xs font-mono font-black border uppercase tracking-wider shadow-inner text-center shrink-0 min-w-[70px]", 
-                            targetUser.team && TEAM_COLORS[targetUser.team as Team] && targetUser.team !== 'none' 
-                              ? `${TEAM_COLORS[targetUser.team as Team].secondary} ${TEAM_COLORS[targetUser.team as Team].primary} dark:border-${targetUser.team}-500/30 border-${targetUser.team}-500/20` 
-                              : "bg-slate-50 dark:bg-zinc-900 border-black/5 dark:border-white/5 dark:text-white text-slate-800"
-                          )}>
+                          <div className={cn("px-3 py-1.5 rounded-xl text-xs font-mono font-black border uppercase tracking-wider shadow-inner text-center shrink-0 min-w-[70px]", teamAccent.pointsBadge)}>
                             +{hideUserScores ? '—' : (sub.points || 0)} pts
                           </div>
                         )}

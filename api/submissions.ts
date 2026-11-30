@@ -104,10 +104,130 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
   }
 
-  // 2. Handle GET: Fetch single submission by ID, list submissions, or sync Steam stats
+  // 2. Handle GET: Fetch single submission by ID, list submissions, previous game stats, or sync Steam stats
   if (req.method === 'GET') {
     try {
       const action = req.query.action;
+
+      // 2a. Historical lookup for repeat game submissions across past events
+      if (action === 'previous-game-stats') {
+        const rawUserId = (req.headers['x-user-id'] || req.headers['x-steam-id'] || req.query.userId || req.query.user_id) as string | undefined;
+        if (!rawUserId || !String(rawUserId).trim()) {
+          return res.status(401).json({ error: 'Unauthorized: Missing user ID' });
+        }
+
+        const primaryId = String(rawUserId).trim();
+        const candidateIds = new Set<string>([primaryId]);
+        const cleanPrimary = primaryId.startsWith('discord_') ? primaryId.replace('discord_', '') : primaryId;
+        candidateIds.add(cleanPrimary);
+        candidateIds.add(`discord_${cleanPrimary}`);
+
+        const { data: profileRows } = await supabase
+          .from('profiles')
+          .select('id, steamid, discord_id')
+          .or(buildProfileOrFilter(primaryId));
+
+        (profileRows || []).forEach((p: any) => {
+          if (p.id) candidateIds.add(String(p.id));
+          if (p.steamid) candidateIds.add(String(p.steamid));
+          if (p.discord_id) {
+            const cleanD = String(p.discord_id).replace('discord_', '');
+            candidateIds.add(cleanD);
+            candidateIds.add(`discord_${cleanD}`);
+          }
+        });
+
+        const steamAppIdParam = req.query.steamAppId || req.query.steam_appid || req.query.appId;
+        const gameIdParam = req.query.gameId || req.query.game_id;
+        const gameTitleParam = String(req.query.gameTitle || req.query.title || '').trim();
+        const excludeEventIdParam = String(req.query.excludeEventId || '').trim();
+
+        const targetAppId = steamAppIdParam && !isNaN(Number(steamAppIdParam)) ? Number(steamAppIdParam) : null;
+        const targetGameId = gameIdParam ? String(gameIdParam).trim() : '';
+        const normalizeGameName = (name: string) =>
+          String(name || '')
+            .toLowerCase()
+            .replace(/[™®©]/g, '')
+            .replace(/[^a-z0-9]+/g, ' ')
+            .trim();
+        const normalizedTargetTitle = normalizeGameName(gameTitleParam);
+
+        const [{ data: activeEvt }, { data: allEvents }, { data: userSubs, error: subsErr }] = await Promise.all([
+          supabase.from('events').select('id').eq('is_active', true).maybeSingle(),
+          supabase.from('events').select('id, title, start_date, is_active'),
+          supabase
+            .from('submissions')
+            .select('*')
+            .in('user_id', Array.from(candidateIds))
+            .order('created_at', { ascending: false })
+        ]);
+
+        if (subsErr) throw subsErr;
+
+        const excludeEvtId = excludeEventIdParam || (activeEvt?.id ? String(activeEvt.id) : '');
+        const eventMap = new Map<string, any>();
+        (allEvents || []).forEach((e: any) => {
+          if (e?.id) eventMap.set(String(e.id), e);
+        });
+
+        const matchingPastSub = (userSubs || []).find((s: any) => {
+          if (!s) return false;
+          if (excludeEvtId && s.event_id && String(s.event_id) === excludeEvtId) return false;
+          const pLower = String(s.platform || '').toLowerCase();
+          const gLower = String(s.game_name || '').toLowerCase();
+          if (
+            pLower.includes('screenshot') ||
+            pLower.includes('bingo') ||
+            pLower === 'system' ||
+            gLower === 'screenshot points' ||
+            gLower === 'bingo points' ||
+            gLower === 'team award' ||
+            gLower === 'event update'
+          ) {
+            return false;
+          }
+
+          const appMatch = targetAppId !== null && s.steam_appid && Number(s.steam_appid) === targetAppId;
+          const gameIdMatch = Boolean(targetGameId && s.game_id && String(s.game_id) === targetGameId);
+          const titleMatch = Boolean(normalizedTargetTitle && normalizeGameName(s.game_name) === normalizedTargetTitle);
+          if (!appMatch && !gameIdMatch && !titleMatch) return false;
+
+          const endingHours = s.hours_after !== undefined && s.hours_after !== null && Number(s.hours_after) > 0
+            ? Number(s.hours_after)
+            : Number(s.hours_during ?? s.hours_before ?? 0);
+          const endingAch = s.achievements_after !== undefined && s.achievements_after !== null && Number(s.achievements_after) > 0
+            ? Number(s.achievements_after)
+            : (Number(s.achievements_before || 0) + Number(s.achievements_during || 0));
+
+          return endingHours > 0 || endingAch > 0;
+        });
+
+        if (!matchingPastSub) {
+          return res.status(200).json({ found: false });
+        }
+
+        const endingHours = matchingPastSub.hours_after !== undefined && matchingPastSub.hours_after !== null && Number(matchingPastSub.hours_after) > 0
+          ? parseFloat(Number(matchingPastSub.hours_after).toFixed(1))
+          : parseFloat(Number(matchingPastSub.hours_during ?? matchingPastSub.hours_before ?? 0).toFixed(1));
+        const endingAchievements = matchingPastSub.achievements_after !== undefined && matchingPastSub.achievements_after !== null && Number(matchingPastSub.achievements_after) > 0
+          ? Math.round(Number(matchingPastSub.achievements_after))
+          : Math.round(Number(matchingPastSub.achievements_before || 0) + Number(matchingPastSub.achievements_during || 0));
+
+        const matchedEvent = matchingPastSub.event_id ? eventMap.get(String(matchingPastSub.event_id)) : null;
+
+        return res.status(200).json({
+          found: true,
+          submissionId: matchingPastSub.id,
+          eventId: matchingPastSub.event_id || null,
+          eventTitle: matchedEvent?.title || 'Previous Event',
+          gameName: matchingPastSub.game_name,
+          endingHours,
+          endingAchievements,
+          completionStatus: matchingPastSub.completion_status || 'unfinished',
+          createdAt: matchingPastSub.created_at
+        });
+      }
+
       const isSteamStatsRequest = action === 'steam-stats' || action === 'user-game-stats' || (!!req.query.appId && id === null) || !!req.query.steamAppId;
 
       if (isSteamStatsRequest) {
@@ -253,10 +373,32 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       const userId = (req.query.userId || req.query.user_id || req.headers['x-user-id'] || req.headers['x-steam-id']) as string | undefined;
       const eventIdParam = (req.query.eventId || req.query.event_id) as string | undefined;
+      const includeAdjustments = req.query.includeAdjustments === 'true' || req.query.includeBonus === 'true';
 
       let query = supabase.from('submissions').select('*').order('created_at', { ascending: false });
       if (userId) {
-        query = query.or(`user_id.eq.${userId},steamid.eq.${userId}`);
+        const trimmedUid = String(userId).trim();
+        const candidateIds = new Set<string>([trimmedUid]);
+        const cleanUid = trimmedUid.startsWith('discord_') ? trimmedUid.replace('discord_', '') : trimmedUid;
+        candidateIds.add(cleanUid);
+        candidateIds.add(`discord_${cleanUid}`);
+
+        const { data: profileRows } = await supabase
+          .from('profiles')
+          .select('id, steamid, discord_id')
+          .or(buildProfileOrFilter(trimmedUid));
+
+        (profileRows || []).forEach((p: any) => {
+          if (p.id) candidateIds.add(String(p.id));
+          if (p.steamid) candidateIds.add(String(p.steamid));
+          if (p.discord_id) {
+            const cleanD = String(p.discord_id).replace('discord_', '');
+            candidateIds.add(cleanD);
+            candidateIds.add(`discord_${cleanD}`);
+          }
+        });
+
+        query = query.in('user_id', Array.from(candidateIds));
       }
       if (eventIdParam && eventIdParam !== 'all') {
         query = query.eq('event_id', eventIdParam);
@@ -264,6 +406,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       const { data, error } = await query;
       if (error) throw error;
+
+      if (includeAdjustments) {
+        return res.status(200).json(data || []);
+      }
 
       const nonScreenshotSubs = (data || []).filter((s: any) => {
         const platform = String(s.platform || '').toLowerCase();
