@@ -16,6 +16,33 @@ import { savePreviousEventAndResetTeams } from './api/events.js';
 
 let supabaseClient: any = null;
 
+async function fetchAllRows<T = any>(
+  buildQuery: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: any }>,
+  pageSize: number = 1000
+): Promise<{ data: T[]; error: any }> {
+  const allRows: T[] = [];
+  let from = 0;
+  while (true) {
+    const to = from + pageSize - 1;
+    const { data, error } = await buildQuery(from, to);
+    if (error) return { data: allRows, error };
+    if (!data || data.length === 0) break;
+    allRows.push(...data);
+    if (data.length < pageSize) break;
+    from += pageSize;
+  }
+  return { data: allRows, error: null };
+}
+
+function toNumericGameId(raw: unknown): number | null {
+  if (raw === null || raw === undefined) return null;
+  const cleaned = String(raw).trim().replace(/^steam_/, '');
+  if (!/^\d+$/.test(cleaned)) return null;
+  const num = Number(cleaned);
+  if (!Number.isSafeInteger(num) || num <= 0 || num > 2147483647) return null;
+  return num;
+}
+
 async function forceRecalculateEventWinner(supabase: any, eventId: string) {
   try {
     const { data: event } = await supabase
@@ -27,11 +54,14 @@ async function forceRecalculateEventWinner(supabase: any, eventId: string) {
     if (!event) return;
 
     // Fetch verified submissions for this event or null event_id
-    const { data: verifiedSubs } = await supabase
-      .from('submissions')
-      .select('user_id, points, calculated_score')
-      .or(`event_id.eq.${eventId},event_id.is.null`)
-      .eq('status', 'verified');
+    const { data: verifiedSubs } = await fetchAllRows((from, to) =>
+      supabase
+        .from('submissions')
+        .select('user_id, points, calculated_score')
+        .or(`event_id.eq.${eventId},event_id.is.null`)
+        .eq('status', 'verified')
+        .range(from, to)
+    );
 
     const { data: uets } = await supabase
       .from('user_event_teams')
@@ -105,10 +135,13 @@ async function backfillSubmissionEventIds(supabase: any) {
 
     const activeEvent = events.find((e: any) => e.is_active) || events[events.length - 1];
 
-    const { data: nullSubs, error: subsErr } = await supabase
-      .from('submissions')
-      .select('id, created_at, user_id')
-      .is('event_id', null);
+    const { data: nullSubs, error: subsErr } = await fetchAllRows((from, to) =>
+      supabase
+        .from('submissions')
+        .select('id, created_at, user_id')
+        .is('event_id', null)
+        .range(from, to)
+    );
 
     if (subsErr) {
       console.error('[Backfill] Error querying null event_id submissions:', subsErr);
@@ -144,9 +177,9 @@ async function backfillSubmissionEventIds(supabase: any) {
       console.log('[Backfill] All submissions already have an event_id.');
     }
 
-    // Force recalculate event winners for all events to ensure screenshot/bingo points update winner_team
-    for (const ev of events) {
-      await forceRecalculateEventWinner(supabase, ev.id);
+    // Only automatically recalculate winner for the currently active event on startup
+    if (activeEvent && activeEvent.is_active) {
+      await forceRecalculateEventWinner(supabase, activeEvent.id);
     }
   } catch (err) {
     console.error('[Backfill] Error in backfillSubmissionEventIds:', err);
@@ -185,10 +218,13 @@ async function backfillEventTeams(supabase: any) {
       }
     });
 
-    // 1. Fetch all submissions to map user_id -> event_id
-    const { data: subs, error: subsError } = await supabase
-      .from('submissions')
-      .select('user_id, event_id');
+    // 1. Fetch all submissions (paginated) to map user_id -> event_id
+    const { data: subs, error: subsError } = await fetchAllRows((from, to) =>
+      supabase
+        .from('submissions')
+        .select('user_id, event_id')
+        .range(from, to)
+    );
       
     if (subsError) {
       console.error('[Backfill] Error fetching submissions:', subsError);
@@ -909,24 +945,48 @@ async function fetchSteamAchievementCount(appId: number | string): Promise<numbe
 }
 
 const getAndSyncGameData = async (supabase: any, title: string, gameId: string, image: string, steamAppId?: number | string) => {
-    const safeGameId = (gameId && String(gameId) !== 'undefined' && String(gameId) !== 'null' && String(gameId).trim() !== '') 
-      ? String(gameId).trim() 
-      : (steamAppId ? `steam_${steamAppId}` : `custom_${Date.now()}`);
+    const numericSteamAppId = toNumericGameId(steamAppId);
+    const numericGameId = toNumericGameId(gameId);
+    const resolvedNumericId = numericGameId ?? numericSteamAppId;
+    const safeGameId = resolvedNumericId !== null
+      ? String(resolvedNumericId)
+      : (gameId && String(gameId) !== 'undefined' && String(gameId) !== 'null' && String(gameId).trim() !== '')
+        ? String(gameId).trim()
+        : `custom_${Date.now()}`;
 
-    // 1. Check if game already exists in our 'games' table
-    const { data: existingGame } = await supabase
-      .from('games')
-      .select('*')
-      .eq('id', safeGameId)
-      .maybeSingle();
+    // 1. Check if game already exists in our 'games' table (integer columns only)
+    let existingGame: any = null;
+    if (resolvedNumericId !== null) {
+      const orParts = [`id.eq.${resolvedNumericId}`];
+      if (numericSteamAppId !== null) {
+        orParts.push(`steam_appid.eq.${numericSteamAppId}`);
+      } else {
+        orParts.push(`steam_appid.eq.${resolvedNumericId}`);
+      }
+      const { data } = await supabase
+        .from('games')
+        .select('*')
+        .or(Array.from(new Set(orParts)).join(','))
+        .limit(1)
+        .maybeSingle();
+      existingGame = data;
+    } else if (title) {
+      const { data } = await supabase
+        .from('games')
+        .select('*')
+        .eq('title', title)
+        .limit(1)
+        .maybeSingle();
+      existingGame = data;
+    }
 
     // If game exists and has HLTB data (> 0) and total achievements (if steam), return existing ID
     if (existingGame && (existingGame.hltb_main > 0 || existingGame.hltb_main === -1)) {
         // If we have a steam app id now but didn't have total achievements before, we should update
-        if (steamAppId && !existingGame.total_achievements) {
+        if (numericSteamAppId !== null && !existingGame.total_achievements) {
           // Continue to update
         } else {
-          return existingGame.id;
+          return String(existingGame.id);
         }
     }
 
@@ -941,33 +1001,38 @@ const getAndSyncGameData = async (supabase: any, title: string, gameId: string, 
 
     // 2.5 Fetch Total Achievements if Steam
     let totalAchievements = existingGame?.total_achievements || 0;
-    if (steamAppId) {
-      const steamTotal = await fetchSteamAchievementCount(steamAppId);
+    if (numericSteamAppId !== null) {
+      const steamTotal = await fetchSteamAchievementCount(numericSteamAppId);
       if (steamTotal > 0) totalAchievements = steamTotal;
     }
 
-    // 3. Upsert into the 'games' table
-    const gameData: any = {
-      id: safeGameId,
-      title: title || 'Unknown Game',
-      image_url: image || '',
-      hltb_main: hltb?.notFound ? -1 : (hltb?.hltb_main || existingGame?.hltb_main || 0),
-      hltb_extras: hltb?.hltb_extras || existingGame?.hltb_extras || 0,
-      hltb_completionist: hltb?.hltb_completionist || existingGame?.hltb_completionist || 0,
-      total_achievements: totalAchievements,
-      updated_at: new Date().toISOString()
-    };
+    // 3. Upsert into the 'games' table using integer id only
+    const upsertId = existingGame?.id ?? resolvedNumericId;
+    if (upsertId !== null && upsertId !== undefined) {
+      const gameData: any = {
+        id: upsertId,
+        title: title || 'Unknown Game',
+        image_url: image || '',
+        hltb_main: hltb?.notFound ? -1 : (hltb?.hltb_main || existingGame?.hltb_main || 0),
+        hltb_extras: hltb?.hltb_extras || existingGame?.hltb_extras || 0,
+        hltb_completionist: hltb?.hltb_completionist || existingGame?.hltb_completionist || 0,
+        total_achievements: totalAchievements,
+        updated_at: new Date().toISOString()
+      };
 
-    if (steamAppId) {
-      gameData.steam_appid = parseInt(String(steamAppId));
-    }
+      if (numericSteamAppId !== null) {
+        gameData.steam_appid = numericSteamAppId;
+      }
 
-    const { error: upsertError } = await supabase
-      .from('games')
-      .upsert(gameData, { onConflict: 'id' });
+      const { error: upsertError } = await supabase
+        .from('games')
+        .upsert(gameData, { onConflict: 'id' });
 
-    if (upsertError) {
-      console.error('Failed to sync game record:', upsertError);
+      if (upsertError) {
+        console.error('Failed to sync game record:', upsertError);
+      }
+
+      return String(upsertId);
     }
 
     return safeGameId;
@@ -2048,10 +2113,16 @@ async function createServer() {
     const supabase = getSupabase();
     if (!supabase) return res.status(500).json({ error: 'Database unavailable' });
 
+    const numericId = toNumericGameId(req.params.id);
+    if (numericId === null) {
+      return res.status(400).json({ error: 'Invalid game ID' });
+    }
+
     const { data, error } = await supabase
       .from('games')
       .select('*, submissions(count)')
-      .eq('id', req.params.id)
+      .or(`id.eq.${numericId},steam_appid.eq.${numericId}`)
+      .limit(1)
       .maybeSingle();
 
     if (error) {
@@ -2229,11 +2300,14 @@ async function createServer() {
       const userEventPoints: Record<string, number> = {};
       if (activeEvtId) {
         try {
-          const { data: activeSubs } = await supabase
-            .from('submissions')
-            .select('user_id, points, calculated_score, status')
-            .eq('event_id', activeEvtId)
-            .or('status.eq.verified,status.eq.approved');
+          const { data: activeSubs } = await fetchAllRows((from, to) =>
+            supabase
+              .from('submissions')
+              .select('user_id, points, calculated_score, status')
+              .eq('event_id', activeEvtId)
+              .or('status.eq.verified,status.eq.approved')
+              .range(from, to)
+          );
 
           (activeSubs || []).forEach((s: any) => {
             const uid = String(s.user_id || '').trim();
@@ -2245,10 +2319,13 @@ async function createServer() {
             }
           });
 
-          const { data: activeAdjs } = await supabase
-            .from('team_adjustments')
-            .select('user_id, points')
-            .eq('event_id', activeEvtId);
+          const { data: activeAdjs } = await fetchAllRows((from, to) =>
+            supabase
+              .from('team_adjustments')
+              .select('user_id, points')
+              .eq('event_id', activeEvtId)
+              .range(from, to)
+          );
 
           (activeAdjs || []).forEach((a: any) => {
             const uid = String(a.user_id || '').trim();
@@ -2343,12 +2420,15 @@ async function createServer() {
       }
 
       if (!winnerTeam) {
-        // Calculate winner team from verified submissions
-        const { data: verifiedSubs } = await supabase
-          .from('submissions')
-          .select('user_id, points')
-          .eq('event_id', eventId)
-          .eq('status', 'verified');
+        // Calculate winner team from verified submissions (paginated)
+        const { data: verifiedSubs } = await fetchAllRows((from, to) =>
+          supabase
+            .from('submissions')
+            .select('user_id, points')
+            .eq('event_id', eventId)
+            .eq('status', 'verified')
+            .range(from, to)
+        );
 
         const { data: uets } = await supabase
           .from('user_event_teams')
@@ -2427,11 +2507,16 @@ async function createServer() {
         .maybeSingle();
 
       const isCurrentOrActive = activeEvent ? activeEvent.id === eventId : Boolean(event.is_active);
+      if (!isCurrentOrActive && !forceResync) return;
 
-      // 1. Fetch current submissions and team adjustments for this event
-      const { data: allSubs } = await supabase
-        .from('submissions')
-        .select('*');
+      // 1. Fetch current submissions and team adjustments strictly for this event (paginated)
+      const { data: allSubs } = await fetchAllRows((from, to) =>
+        supabase
+          .from('submissions')
+          .select('*')
+          .eq('event_id', eventId)
+          .range(from, to)
+      );
 
       const isMatchingSub = (sub: any) => {
         if (!sub.user_id || sub.user_id === 'system_notification' || sub.game_name === 'Event Update') return false;
@@ -2442,9 +2527,13 @@ async function createServer() {
 
       const verifiedSubs = (allSubs || []).filter(isMatchingSub);
 
-      const { data: allAdjustments } = await supabase
-        .from('team_adjustments')
-        .select('*');
+      const { data: allAdjustments } = await fetchAllRows((from, to) =>
+        supabase
+          .from('team_adjustments')
+          .select('*')
+          .eq('event_id', eventId)
+          .range(from, to)
+      );
 
       const isMatchingAdj = (adj: any) => {
         return Boolean(adj.event_id && String(adj.event_id) === String(eventId));
@@ -2925,10 +3014,16 @@ async function createServer() {
         if (p.id) profileMap.set(String(p.id).trim(), p);
       });
 
-      // 3. Fetch submissions for active event
-      const { data: allSubs, error: subError } = await supabase
-        .from('submissions')
-        .select('id, user_id, points, calculated_score, game_name, status, platform, event_id, notes');
+      // 3. Fetch submissions strictly for active event (paginated)
+      const { data: allSubs, error: subError } = activeEvent?.id
+        ? await fetchAllRows((from, to) =>
+            supabase
+              .from('submissions')
+              .select('id, user_id, points, calculated_score, game_name, status, platform, event_id, notes')
+              .eq('event_id', activeEvent.id)
+              .range(from, to)
+          )
+        : { data: [], error: null };
 
       if (subError) throw subError;
 
@@ -2993,8 +3088,16 @@ async function createServer() {
         }
       });
 
-      // 6. Fetch adjustments strictly for active event
-      const { data: allAdjustments } = await supabase.from('team_adjustments').select('user_id, points, event_id');
+      // 6. Fetch adjustments strictly for active event (paginated)
+      const { data: allAdjustments } = activeEvent?.id
+        ? await fetchAllRows((from, to) =>
+            supabase
+              .from('team_adjustments')
+              .select('user_id, points, event_id')
+              .eq('event_id', activeEvent.id)
+              .range(from, to)
+          )
+        : { data: [] };
       const adjustments = (allAdjustments || []).filter((adj: any) => {
         return Boolean(activeEvent && adj.event_id && String(adj.event_id) === String(activeEvent.id));
       });
@@ -3130,20 +3233,22 @@ async function createServer() {
 
       const isActiveTarget = activeEvent ? activeEvent.id === targetEventId : false;
 
-      // 2. Query submissions for target event
-      let subQuery = supabase
-        .from('submissions')
-        .select('game_id, game_name, game_image, steam_appid, user_id, user_name, user_avatar, event_id, status, points, calculated_score');
+      // 2. Query submissions for target event (paginated)
+      const { data: submissions, error } = await fetchAllRows((from, to) => {
+        let subQuery = supabase
+          .from('submissions')
+          .select('game_id, game_name, game_image, steam_appid, user_id, user_name, user_avatar, event_id, status, points, calculated_score');
 
-      if (targetEventId === 'all') {
-        // No event_id filter
-      } else if (isActiveTarget) {
-        subQuery = subQuery.or(`event_id.eq.${targetEventId},event_id.is.null`);
-      } else {
-        subQuery = subQuery.eq('event_id', targetEventId);
-      }
+        if (targetEventId === 'all') {
+          // No event_id filter
+        } else if (isActiveTarget) {
+          subQuery = subQuery.or(`event_id.eq.${targetEventId},event_id.is.null`);
+        } else {
+          subQuery = subQuery.eq('event_id', targetEventId);
+        }
 
-      const { data: submissions, error } = await subQuery;
+        return subQuery.range(from, to);
+      });
 
       if (error) throw error;
       if (!submissions || submissions.length === 0) return res.json([]);
@@ -3298,9 +3403,13 @@ async function createServer() {
 
       const isCurrentOrActive = activeEvent ? activeEvent.id === eventId : Boolean(event.is_active);
 
-      const { data: allEventSubs, error: subErr } = await supabase
-        .from('submissions')
-        .select('*');
+      const { data: allEventSubs, error: subErr } = await fetchAllRows((from, to) =>
+        supabase
+          .from('submissions')
+          .select('*')
+          .eq('event_id', eventId)
+          .range(from, to)
+      );
 
       if (subErr) throw subErr;
 
@@ -3313,9 +3422,13 @@ async function createServer() {
 
       const eventSubs = (allEventSubs || []).filter(isMatchingSub);
 
-      const { data: allAdjustments } = await supabase
-        .from('team_adjustments')
-        .select('*');
+      const { data: allAdjustments } = await fetchAllRows((from, to) =>
+        supabase
+          .from('team_adjustments')
+          .select('*')
+          .eq('event_id', eventId)
+          .range(from, to)
+      );
 
       const isMatchingAdj = (adj: any) => {
         return Boolean(adj.event_id && String(adj.event_id) === String(eventId));
@@ -4061,10 +4174,10 @@ async function createServer() {
         updatedRecords.push({ userId: id, steamid: primarySteamId, eventId: targetEventId, team: dbTeam });
       }
 
-      // Synchronize event score snapshot to migrate points to target team
+      // Synchronize event score snapshot only if targetEventId is the active event (never force-resync past events)
       if (targetEventId) {
         try {
-          await ensureEventScoresSaved(supabase, targetEventId, true);
+          await ensureEventScoresSaved(supabase, targetEventId);
         } catch (snapErr) {
           console.warn('[Admin] Failed to refresh event snapshot on team change:', snapErr);
         }
@@ -4535,7 +4648,10 @@ async function createServer() {
       // Check if this is a game with no achievements
       const meta = parseNotesMeta(notes || '');
       if (meta.hasNoAchievements) {
-        const { data: syncedGame } = await supabase.from('games').select('hltb_main, hltb_extras').eq('id', internalGameId).maybeSingle();
+        const numericGameId = toNumericGameId(internalGameId);
+        const { data: syncedGame } = numericGameId !== null
+          ? await supabase.from('games').select('hltb_main, hltb_extras').eq('id', numericGameId).maybeSingle()
+          : { data: null };
         const gameHltbMain = syncedGame?.hltb_main || 0;
         const gameHltbExtras = syncedGame?.hltb_extras || 0;
         const levelVal = meta.level !== undefined ? meta.level : 2;
@@ -4745,7 +4861,10 @@ async function createServer() {
       // Check if this is a game with no achievements
       const meta = parseNotesMeta(notes || '');
       if (meta.hasNoAchievements) {
-        const { data: syncedGame } = await supabase.from('games').select('hltb_main, hltb_extras').eq('id', sub.game_id).maybeSingle();
+        const numericGameId = toNumericGameId(sub.game_id);
+        const { data: syncedGame } = numericGameId !== null
+          ? await supabase.from('games').select('hltb_main, hltb_extras').eq('id', numericGameId).maybeSingle()
+          : { data: null };
         const gameHltbMain = syncedGame?.hltb_main || 0;
         const gameHltbExtras = syncedGame?.hltb_extras || 0;
         const levelVal = meta.level !== undefined ? meta.level : 2;
@@ -4867,11 +4986,18 @@ async function createServer() {
     try {
       console.log('[Admin] Fetching all submissions enriched with teams...');
       
-      // Fetch submissions
-      const { data: submissions, error: subError } = await supabase
-        .from('submissions')
-        .select('*')
-        .order('created_at', { ascending: false });
+      // Fetch submissions (filtered by eventId if provided, paginated to avoid 1,000-row cutoff)
+      const requestedEventId = req.query.eventId || req.query.event_id;
+      const { data: submissions, error: subError } = await fetchAllRows((from, to) => {
+        let q = supabase
+          .from('submissions')
+          .select('*')
+          .order('created_at', { ascending: false });
+        if (requestedEventId && requestedEventId !== 'all') {
+          q = q.eq('event_id', String(requestedEventId));
+        }
+        return q.range(from, to);
+      });
 
       if (subError) {
         console.error('[Admin] submissions fetch error:', subError);
@@ -4883,9 +5009,15 @@ async function createServer() {
         return res.json([]);
       }
 
-      // Separately fetch profiles and games metadata
+      // Separately fetch profiles and games metadata (integer game IDs only)
       const userIds = Array.from(new Set(submissions.map((s: any) => s.user_id).filter(Boolean)));
-      const gameIds = Array.from(new Set(submissions.map((s: any) => s.game_id).filter(Boolean)));
+      const gameIds = Array.from(
+        new Set(
+          submissions
+            .map((s: any) => toNumericGameId(s.game_id))
+            .filter((n: number | null): n is number => n !== null)
+        )
+      );
       
       const [profileRes, gamesRes] = await Promise.all([
         supabase.from('profiles').select('steamid, discord_id, team, steam_name, steam_avatar, discord_name, discord_avatar, active_avatar'),
@@ -4943,42 +5075,22 @@ async function createServer() {
               if (count > 0) {
                 totalAchMap[appId] = count;
                 totalAchMap[`steam_${appId}`] = count;
-                // Update Supabase games table asynchronously
-                await supabase
-                  .from('games')
-                  .update({ total_achievements: count })
-                  .or(`id.eq.${appId},id.eq.steam_${appId},steam_appid.eq.${appId}`);
+
+                // Update Supabase games table using integer columns only
+                const numericAppId = Number(String(appId).replace(/^steam_/, ''));
+                if (!Number.isNaN(numericAppId)) {
+                  await supabase
+                    .from('games')
+                    .update({ total_achievements: count })
+                    .or(`id.eq.${numericAppId},steam_appid.eq.${numericAppId}`);
+                }
               }
             } catch (e: any) {
               console.warn(`[Admin] Failed to backfill achievements for app ${appId}:`, e?.message);
             }
           })
         );
-      }      if (pendingSteamAppIds.size > 0) {
-  // Resolve up to 12 missing Steam achievement schemas in parallel
-  await Promise.all(
-    Array.from(pendingSteamAppIds).slice(0, 12).map(async (appId) => {
-      try {
-        const count = await fetchSteamAchievementCount(appId);
-        if (count > 0) {
-          totalAchMap[appId] = count;
-          totalAchMap[`steam_${appId}`] = count;
-
-          // Update Supabase games table using integer columns only
-          const numericAppId = Number(String(appId).replace(/^steam_/, ''));
-          if (!Number.isNaN(numericAppId)) {
-            await supabase
-              .from('games')
-              .update({ total_achievements: count })
-              .or(`id.eq.${numericAppId},steam_appid.eq.${numericAppId}`);
-          }
-        }
-      } catch (e: any) {
-        console.warn(`[Admin] Failed to backfill achievements for app ${appId}:`, e?.message);
       }
-    })
-  );
-}
 
       const enriched = submissions.map((s: any) => {
         const uId = String(s.user_id || '');
@@ -5472,12 +5584,13 @@ async function createServer() {
       // Ensure historical team relations are initialized
       await backfillEventTeams(supabase);
 
-      let subQuery = supabase.from('submissions').select('*').order('created_at', { ascending: false });
-      if (eventId) subQuery = subQuery.eq('event_id', String(eventId));
-      if (status && status !== 'all') subQuery = subQuery.eq('status', String(status));
-
       const [submissionsRes, profilesRes, eventsRes, userEventTeamsRes] = await Promise.all([
-        subQuery,
+        fetchAllRows((from, to) => {
+          let subQuery = supabase.from('submissions').select('*').order('created_at', { ascending: false });
+          if (eventId) subQuery = subQuery.eq('event_id', String(eventId));
+          if (status && status !== 'all') subQuery = subQuery.eq('status', String(status));
+          return subQuery.range(from, to);
+        }),
         supabase.from('profiles').select('steamid, team, steam_name, discord_name'),
         supabase.from('events').select('id, title'),
         supabase.from('user_event_teams').select('steamid, event_id, team')
@@ -5595,18 +5708,29 @@ async function createServer() {
         return res.json({ success: true, count: 0, usersSynced: 0, message: 'No active event found. Past events are preserved.' });
       }
 
-      // 1. Fetch verified submissions for the current active event
-      const { data: subs, error: fetchError } = await supabase
-        .from('submissions')
-        .select('*')
-        .eq('status', 'verified')
-        .eq('event_id', activeEvent.id);
+      // 1. Fetch verified submissions for the current active event (paginated)
+      const { data: subs, error: fetchError } = await fetchAllRows((from, to) =>
+        supabase
+          .from('submissions')
+          .select('*')
+          .eq('status', 'verified')
+          .eq('event_id', activeEvent.id)
+          .range(from, to)
+      );
       if (fetchError) throw fetchError;
 
       console.log(`[Admin] Recalculating points for ${subs.length} submissions in active event ${activeEvent.id}...`);
 
-      const gameIds = Array.from(new Set(subs.map((s: any) => s.game_id)));
-      const { data: games } = await supabase.from('games').select('id, hltb_main, hltb_extras').in('id', gameIds);
+      const gameIds = Array.from(
+        new Set(
+          subs
+            .map((s: any) => toNumericGameId(s.game_id))
+            .filter((n: number | null): n is number => n !== null)
+        )
+      );
+      const { data: games } = gameIds.length > 0
+        ? await supabase.from('games').select('id, hltb_main, hltb_extras').in('id', gameIds)
+        : { data: [] };
       const gameMap: Record<string, any> = {};
       (games || []).forEach((g: any) => {
         gameMap[g.id] = g;
@@ -5668,11 +5792,14 @@ async function createServer() {
       }
 
       // 2. Fetch unique user IDs for the current active event's verified submissions to sync their points
-      const { data: usersToSync } = await supabase
-        .from('submissions')
-        .select('user_id')
-        .eq('status', 'verified')
-        .eq('event_id', activeEvent.id);
+      const { data: usersToSync } = await fetchAllRows((from, to) =>
+        supabase
+          .from('submissions')
+          .select('user_id')
+          .eq('status', 'verified')
+          .eq('event_id', activeEvent.id)
+          .range(from, to)
+      );
       const uniqueUserIds = [...new Set(usersToSync?.map((s: any) => s.user_id) || [])];
 
       for (const uid of uniqueUserIds) {
@@ -5692,14 +5819,23 @@ async function createServer() {
     if (!supabase) return res.status(500).json({ error: 'Supabase unavailable' });
 
     try {
-      // 1. Get unique game IDs from SUBMISSIONS first (as requested: "only read the games that have been submitted")
-      const { data: submittedGames, error: subError } = await supabase
-        .from('submissions')
-        .select('game_id');
+      // 1. Get unique game IDs from SUBMISSIONS first (paginated, integer IDs only)
+      const { data: submittedGames, error: subError } = await fetchAllRows((from, to) =>
+        supabase
+          .from('submissions')
+          .select('game_id')
+          .range(from, to)
+      );
       
       if (subError) throw subError;
       
-      const gameIds = [...new Set(submittedGames.map((s: any) => s.game_id))];
+      const gameIds = Array.from(
+        new Set(
+          submittedGames
+            .map((s: any) => toNumericGameId(s.game_id))
+            .filter((n: number | null): n is number => n !== null)
+        )
+      );
       
       if (gameIds.length === 0) {
         return res.json({ message: 'No games submitted yet.', count: 0, updated: 0, remaining: 0, totalRemaining: 0 });
@@ -5975,11 +6111,21 @@ async function createServer() {
         console.warn('⚠️ user_event_teams table check failed inside /api/events endpoint, falling back to current profile teams.');
       }
 
-      // Gather verified submissions & adjustments
-      const { data: verifiedSubs } = await supabase
-        .from('submissions')
-        .select('event_id, user_id, points, calculated_score')
-        .eq('status', 'verified');
+      // Gather verified submissions only for inactive events that still lack a saved winner_team
+      const eventIdsNeedingWinner = events
+        .filter((ev: any) => !ev.is_active && !ev.winner_team && !(ev.description && ev.description.includes('<!--WINNER:')))
+        .map((ev: any) => ev.id);
+
+      const { data: verifiedSubs } = eventIdsNeedingWinner.length > 0
+        ? await fetchAllRows((from, to) =>
+            supabase
+              .from('submissions')
+              .select('event_id, user_id, points, calculated_score')
+              .in('event_id', eventIdsNeedingWinner)
+              .eq('status', 'verified')
+              .range(from, to)
+          )
+        : { data: [] };
 
       const subsByEvent = new Map<string, any[]>();
       (verifiedSubs || []).forEach((sub: any) => {
@@ -6262,10 +6408,14 @@ async function createServer() {
     const supabase = getSupabase();
     if (!supabase) return res.json([]);
     try {
-      let { data: allSubmissions, error } = await supabase
-        .from('submissions')
-        .select('*')
-        .order('created_at', { ascending: false });
+      const { data: allSubmissions, error } = await fetchAllRows((from, to) =>
+        supabase
+          .from('submissions')
+          .select('*')
+          .or('user_id.ilike.team_pts_%,game_name.ilike.%Points%,game_name.ilike.%Award%,platform.ilike.%Points%,platform.ilike.%Award%,notes.ilike.%adminId%')
+          .order('created_at', { ascending: false })
+          .range(from, to)
+      );
 
       if (error) throw error;
 
@@ -6439,15 +6589,26 @@ async function createServer() {
         targetEventId = activeEvent?.id || null;
       }
 
-      let subsQ = supabase.from('submissions').select('*').order('created_at', { ascending: false });
-      let teamAdjQ = supabase.from('team_adjustments').select('*').order('created_at', { ascending: false });
-
-      if (targetEventId && req.query.all !== 'true') {
-        subsQ = subsQ.eq('event_id', targetEventId);
-        teamAdjQ = teamAdjQ.eq('event_id', targetEventId);
-      }
-
-      const [subsRes, teamAdjRes] = await Promise.all([subsQ, teamAdjQ]);
+      const [subsRes, teamAdjRes] = await Promise.all([
+        fetchAllRows((from, to) => {
+          let subsQ = supabase
+            .from('submissions')
+            .select('*')
+            .or('user_id.ilike.team_pts_%,game_name.eq.Screenshot Points,game_name.eq.Bingo Points,game_name.eq.Team Award,game_name.ilike.Screenshot Contest%,game_name.ilike.Bingo Contest%,game_name.ilike.%Screenshot Submission%,game_name.ilike.%Bingo Submission%,platform.eq.Screenshot Points,platform.eq.Bingo Points,platform.eq.Screenshot Event,platform.eq.Bingo Event,platform.eq.System')
+            .order('created_at', { ascending: false });
+          if (targetEventId && req.query.all !== 'true') {
+            subsQ = subsQ.eq('event_id', targetEventId);
+          }
+          return subsQ.range(from, to);
+        }),
+        fetchAllRows((from, to) => {
+          let teamAdjQ = supabase.from('team_adjustments').select('*').order('created_at', { ascending: false });
+          if (targetEventId && req.query.all !== 'true') {
+            teamAdjQ = teamAdjQ.eq('event_id', targetEventId);
+          }
+          return teamAdjQ.range(from, to);
+        })
+      ]);
 
       const rawSubs = subsRes.data || [];
       const rawTeamAdj = teamAdjRes.data || [];
@@ -6653,28 +6814,32 @@ async function createServer() {
   // Steam game details proxy with achievements
   app.get('/api/steam/game/:appId', async (req, res) => {
     const rawAppId = req.params.appId;
-    const numericAppId = String(rawAppId).replace(/^steam_/, '').trim();
+    const cleanedAppId = String(rawAppId).replace(/^steam_/, '').trim();
+    const numericAppId = Number(cleanedAppId);
+    if (!cleanedAppId || Number.isNaN(numericAppId)) {
+      return res.status(400).json({ error: 'Invalid Steam App ID' });
+    }
     try {
       const response = await fetch(`https://store.steampowered.com/api/appdetails?appids=${numericAppId}`);
       const data: any = await response.json();
       
-      if (data[numericAppId]?.success) {
-        const details = data[numericAppId].data;
+      if (data[String(numericAppId)]?.success) {
+        const details = data[String(numericAppId)].data;
         const totalAchievements = typeof details.achievements?.total === 'number' ? details.achievements.total : 0;
         
-        // Cache total_achievements in Supabase games table asynchronously
+        // Cache total_achievements in Supabase games table asynchronously (integer columns only)
         const supabase = getSupabase();
-        if (supabase && totalAchievements > 0) {
+        if (supabase && totalAchievements > 0 && !Number.isNaN(numericAppId)) {
           supabase
             .from('games')
             .update({ total_achievements: totalAchievements })
-            .or(`id.eq.${numericAppId},id.eq.steam_${numericAppId},steam_appid.eq.${numericAppId}`)
+            .or(`id.eq.${numericAppId},steam_appid.eq.${numericAppId}`)
             .then(() => {})
             .catch((e: any) => console.warn('[Steam Proxy] Supabase games update error:', e?.message));
         }
 
         res.json({
-          id: numericAppId,
+          id: String(numericAppId),
           title: details.name,
           image: details.header_image,
           totalAchievements: totalAchievements

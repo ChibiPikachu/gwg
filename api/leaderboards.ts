@@ -5,6 +5,24 @@ const supabaseUrl = process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL;
 const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_KEY;
 const supabase = createClient(supabaseUrl!, supabaseKey!);
 
+async function fetchAllRows<T = any>(
+  buildQuery: (from: number, to: number) => any,
+  pageSize = 1000
+): Promise<{ data: T[]; error: any }> {
+  const allRows: T[] = [];
+  let from = 0;
+  while (true) {
+    const to = from + pageSize - 1;
+    const { data, error } = await buildQuery(from, to);
+    if (error) return { data: allRows, error };
+    if (!data || data.length === 0) break;
+    allRows.push(...data);
+    if (data.length < pageSize) break;
+    from += pageSize;
+  }
+  return { data: allRows, error: null };
+}
+
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   // Set CORS headers
   res.setHeader('Access-Control-Allow-Credentials', 'true');
@@ -47,20 +65,23 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
       const isActiveTarget = activeEvent ? activeEvent.id === targetEventId : false;
 
-      // 2. Query submissions for target event
-      let subQuery = supabase
-        .from('submissions')
-        .select('game_id, game_name, game_image, steam_appid, user_id, user_name, user_avatar, event_id, status, points, calculated_score');
+      // 2. Query submissions for target event (paginated to prevent 1,000-row cutoff)
+      const { data: submissions, error } = await fetchAllRows((from, to) => {
+        let subQuery = supabase
+          .from('submissions')
+          .select('game_id, game_name, game_image, steam_appid, user_id, user_name, user_avatar, event_id, status, points, calculated_score')
+          .range(from, to);
 
-      if (targetEventId === 'all') {
-        // No event_id filter
-      } else if (isActiveTarget) {
-        subQuery = subQuery.or(`event_id.eq.${targetEventId},event_id.is.null`);
-      } else {
-        subQuery = subQuery.eq('event_id', targetEventId);
-      }
+        if (targetEventId === 'all') {
+          // No event_id filter
+        } else if (isActiveTarget) {
+          subQuery = subQuery.or(`event_id.eq.${targetEventId},event_id.is.null`);
+        } else {
+          subQuery = subQuery.eq('event_id', targetEventId);
+        }
 
-      const { data: submissions, error } = await subQuery;
+        return subQuery;
+      });
 
       if (error) throw error;
       if (!submissions || submissions.length === 0) return res.status(200).json([]);
@@ -189,48 +210,39 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       } catch (e) {}
     }
 
-    // Fetch submissions for event
-    const { data: allSubs, error: subError } = await supabase
-      .from('submissions')
-      .select('*');
+    const isCurrentOrActive = Boolean(event?.is_active);
+
+    // Fetch submissions for event directly in DB with pagination
+    const { data: allSubs, error: subError } = await fetchAllRows((from, to) => {
+      let q = supabase.from('submissions').select('*').range(from, to);
+      if (eventId) {
+        q = q.eq('event_id', eventId);
+      }
+      return q;
+    });
     if (subError) throw subError;
 
-    const isCurrentOrActive = Boolean(event?.is_active);
     const isMatchingSub = (sub: any) => {
       if (!sub.user_id || sub.user_id === 'system_notification' || sub.game_name === 'Event Update') return false;
       const isVerified = sub.status === 'verified' || sub.status === 'approved' || !sub.status;
       if (!isVerified) return false;
       if (eventId && sub.event_id && String(sub.event_id) === String(eventId)) return true;
-      if (isCurrentOrActive && !sub.event_id) return true;
-      if (!sub.event_id && event?.start_date && event?.end_date && sub.created_at) {
-        const subTime = new Date(sub.created_at).getTime();
-        const start = new Date(event.start_date).getTime() - 86400000;
-        const end = new Date(event.end_date).getTime() + 86400000;
-        if (subTime >= start && subTime <= end) return true;
-      }
+      if (!eventId) return true;
       return false;
     };
 
     const submissions = (allSubs || []).filter(isMatchingSub);
 
-    // Fetch team adjustments
-    const { data: allAdjustments } = await supabase
-      .from('team_adjustments')
-      .select('*');
-
-    const isMatchingAdj = (adj: any) => {
-      if (eventId && adj.event_id && String(adj.event_id) === String(eventId)) return true;
-      if (isCurrentOrActive && !adj.event_id) return true;
-      if (!adj.event_id && event?.start_date && event?.end_date && adj.created_at) {
-        const adjTime = new Date(adj.created_at).getTime();
-        const start = new Date(event.start_date).getTime() - 86400000;
-        const end = new Date(event.end_date).getTime() + 86400000;
-        if (adjTime >= start && adjTime <= end) return true;
+    // Fetch team adjustments for event directly in DB with pagination
+    const { data: allAdjustments } = await fetchAllRows((from, to) => {
+      let q = supabase.from('team_adjustments').select('*').range(from, to);
+      if (eventId) {
+        q = q.eq('event_id', eventId);
       }
-      return false;
-    };
+      return q;
+    });
 
-    const adjustments = (allAdjustments || []).filter(isMatchingAdj);
+    const adjustments = allAdjustments || [];
 
     // Fetch profiles
     const { data: profiles } = await supabase

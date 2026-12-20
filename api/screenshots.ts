@@ -183,22 +183,50 @@ function encodeCommentContent(cleanContent: string | null | undefined, meta: { e
   return `${baseContent} ${metaTag}`;
 }
 
+async function fetchAllRows<T = any>(
+  buildQuery: (from: number, to: number) => any,
+  pageSize = 1000
+): Promise<{ data: T[]; error: any }> {
+  const allRows: T[] = [];
+  let from = 0;
+  while (true) {
+    const to = from + pageSize - 1;
+    const { data, error } = await buildQuery(from, to);
+    if (error) return { data: allRows, error };
+    if (!data || data.length === 0) break;
+    allRows.push(...data);
+    if (data.length < pageSize) break;
+    from += pageSize;
+  }
+  return { data: allRows, error: null };
+}
+
 async function syncEventScoresSnapshot(supabaseClient: any, eventId: string) {
   if (!supabaseClient || !eventId) return;
   try {
     const { data: event } = await supabaseClient.from('events').select('*').eq('id', eventId).maybeSingle();
-    if (!event) return;
+    if (!event || !event.is_active) return;
 
-    const { data: allSubs } = await supabaseClient.from('submissions').select('*');
+    const { data: allSubs } = await fetchAllRows((from, to) =>
+      supabaseClient
+        .from('submissions')
+        .select('*')
+        .eq('event_id', eventId)
+        .range(from, to)
+    );
     const verifiedSubs = (allSubs || []).filter((sub: any) => {
       if (!sub.user_id || sub.user_id === 'system_notification' || sub.game_name === 'Event Update') return false;
       const isVerified = sub.status === 'verified' || sub.status === 'approved' || !sub.status;
-      if (!isVerified) return false;
-      return Boolean(sub.event_id && String(sub.event_id) === String(eventId));
+      return isVerified;
     });
 
-    const { data: allAdjustments } = await supabaseClient.from('team_adjustments').select('*');
-    const eventAdjustments = (allAdjustments || []).filter((adj: any) => Boolean(adj.event_id && String(adj.event_id) === String(eventId)));
+    const { data: eventAdjustments } = await fetchAllRows((from, to) =>
+      supabaseClient
+        .from('team_adjustments')
+        .select('*')
+        .eq('event_id', eventId)
+        .range(from, to)
+    );
 
     const { data: uets } = await supabaseClient.from('user_event_teams').select('steamid, team').eq('event_id', eventId);
     const uetMap = new Map<string, string>();
@@ -434,17 +462,21 @@ async function reconcileUserScreenshotPoints(supabaseClient: any, targetUserId: 
     const validCount = userValidScreenshots.length;
     const validScreenshotIds = new Set<string>(userValidScreenshots.map((s: any) => String(s.id)));
 
-    // 2. Fetch all submissions for this user from submissions table
-    const { data: allSubmissions } = await supabaseClient
-      .from('submissions')
-      .select('id, user_id, points, calculated_score, notes, platform, game_name, status, event_id, created_at')
-      .order('created_at', { ascending: false });
+    const candidateIdList = Array.from(candidateIds);
 
-    const userAllSubs = (allSubmissions || []).filter((sub: any) => {
-      const subUid = String(sub.user_id || '').trim();
-      const subClean = subUid.startsWith('discord_') ? subUid.replace('discord_', '') : subUid;
-      return candidateIds.has(subUid) || candidateIds.has(subClean);
-    });
+    // 2. Fetch all submissions for this user from submissions table (filtered in DB & paginated)
+    const { data: allSubmissions } = candidateIdList.length > 0
+      ? await fetchAllRows((from, to) =>
+          supabaseClient
+            .from('submissions')
+            .select('id, user_id, points, calculated_score, notes, platform, game_name, status, event_id, created_at')
+            .in('user_id', candidateIdList)
+            .order('created_at', { ascending: false })
+            .range(from, to)
+        )
+      : { data: [] };
+
+    const userAllSubs = allSubmissions || [];
 
     const userScreenshotPointRows = userAllSubs.filter((sub: any) => {
       const isScreenshot = sub.platform === 'Screenshot Event' ||
@@ -541,31 +573,37 @@ async function reconcileUserScreenshotPoints(supabaseClient: any, targetUserId: 
       }
     }
 
-    // 3. Recalculate profile points from remaining verified submissions + adjustments
-    const { data: updatedSubmissions } = await supabaseClient
-      .from('submissions')
-      .select('id, user_id, points, calculated_score, notes, platform, game_name, status, created_at')
-      .order('created_at', { ascending: false });
+    // 3. Recalculate profile points from remaining verified submissions + adjustments (filtered in DB & paginated)
+    const { data: updatedSubmissions } = candidateIdList.length > 0
+      ? await fetchAllRows((from, to) =>
+          supabaseClient
+            .from('submissions')
+            .select('id, user_id, points, calculated_score, notes, platform, game_name, status, created_at')
+            .in('user_id', candidateIdList)
+            .order('created_at', { ascending: false })
+            .range(from, to)
+        )
+      : { data: [] };
 
     const remainingUserSubs = (updatedSubmissions || []).filter((sub: any) => {
-      const subUid = String(sub.user_id || '').trim();
-      const subClean = subUid.startsWith('discord_') ? subUid.replace('discord_', '') : subUid;
       const isApproved = sub.status === 'verified' || sub.status === 'approved';
-      return (candidateIds.has(subUid) || candidateIds.has(subClean)) && isApproved && sub.game_name !== 'Event Update';
+      return isApproved && sub.game_name !== 'Event Update';
     });
 
-    // 4. Also fetch adjustments
-    const { data: adjustments } = await supabaseClient
-      .from('team_adjustments')
-      .select('points, user_id');
+    // 4. Also fetch adjustments for this user (filtered in DB & paginated)
+    const { data: adjustments } = candidateIdList.length > 0
+      ? await fetchAllRows((from, to) =>
+          supabaseClient
+            .from('team_adjustments')
+            .select('points, user_id')
+            .in('user_id', candidateIdList)
+            .range(from, to)
+        )
+      : { data: [] };
 
     let userAdjPoints = 0;
     (adjustments || []).forEach((adj: any) => {
-      const adjUid = String(adj.user_id || '').trim();
-      const adjClean = adjUid.startsWith('discord_') ? adjUid.replace('discord_', '') : adjUid;
-      if (candidateIds.has(adjUid) || candidateIds.has(adjClean)) {
-        userAdjPoints += Math.round(Number(adj.points) || 0);
-      }
+      userAdjPoints += Math.round(Number(adj.points) || 0);
     });
 
     let newTotal = userAdjPoints;

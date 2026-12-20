@@ -3,7 +3,7 @@ import { Trophy, Medal, Users, Shield, Bell, Loader2, History, Calendar, Award, 
 import { Team, TEAM_COLORS } from '@/types';
 import { cn, parseEventNumber } from '@/lib/utils';
 import { useAuth } from '@/components/AuthProvider';
-import { supabase, isSupabaseConfigured } from '@/lib/supabase';
+import { supabase, isSupabaseConfigured, fetchAllRows } from '@/lib/supabase';
 import { parseNotesMeta } from '@/components/AdminPanel';
 
 export default function Leaderboard({ onViewProfile }: { onViewProfile?: (id: string) => void }) {
@@ -575,10 +575,17 @@ export default function Leaderboard({ onViewProfile }: { onViewProfile?: (id: st
           });
         }
 
-        // Fetch verified submissions
-        const { data: allSubs } = await supabase
-          .from('submissions')
-          .select('user_id, points, calculated_score, game_name, status, platform, event_id');
+        // Fetch verified submissions for the active event (filtered in DB & paginated)
+        const { data: allSubs } = await fetchAllRows((from, to) => {
+          let q = supabase!
+            .from('submissions')
+            .select('user_id, points, calculated_score, game_name, status, platform, event_id')
+            .range(from, to);
+          if (currentActive?.id) {
+            q = q.eq('event_id', currentActive.id);
+          }
+          return q;
+        });
 
         const { data: allScreenshots } = await supabase
           .from('screenshot_submissions')
@@ -620,10 +627,17 @@ export default function Leaderboard({ onViewProfile }: { onViewProfile?: (id: st
           profilePoints.set(rawId, (profilePoints.get(rawId) || 0) + pts);
         });
 
-        // Fetch team adjustments
-        const { data: adjs } = await supabase
-          .from('team_adjustments')
-          .select('user_id, points, event_id');
+        // Fetch team adjustments for the active event (filtered in DB & paginated)
+        const { data: adjs } = await fetchAllRows((from, to) => {
+          let q = supabase!
+            .from('team_adjustments')
+            .select('user_id, points, event_id')
+            .range(from, to);
+          if (currentActive?.id) {
+            q = q.eq('event_id', currentActive.id);
+          }
+          return q;
+        });
 
         (adjs || []).forEach((adj: any) => {
           if (!adj.user_id || String(adj.user_id).startsWith('team_pts_')) return;
@@ -770,7 +784,7 @@ export default function Leaderboard({ onViewProfile }: { onViewProfile?: (id: st
     setLoadingPrevious(false);
   }, [buildPreviousEventDataFromSnapshot]);
 
-React.useEffect(() => {
+  React.useEffect(() => {
     fetchUsers();
     fetchAdjustments();
 
@@ -792,7 +806,6 @@ React.useEffect(() => {
             if (pastEvts.length > 0) {
               const lastPast = pastEvts[pastEvts.length - 1];
               setSelectedPreviousEventId(lastPast.id);
-              // Removed fetchPreviousEventLeaderboard(lastPast.id, data);
             }
             setLoadingEvent(false);
             return;
@@ -820,7 +833,6 @@ React.useEffect(() => {
           if (pastEvts.length > 0) {
             const lastPast = pastEvts[pastEvts.length - 1];
             setSelectedPreviousEventId(lastPast.id);
-            // Removed fetchPreviousEventLeaderboard(lastPast.id, allEvts);
           }
 
           setLoadingEvent(false);

@@ -36,3 +36,22 @@ export const buildProfileOrFilter = (key: string): string => {
   }
   return `steamid.eq.${cleanKey},steamid.eq.${prefixedDiscordId},discord_id.eq.${cleanKey},discord_id.eq.${cleanDiscordId}`;
 };
+
+export async function fetchAllRows<T = any>(
+  buildQuery: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: any }>,
+  pageSize: number = 1000
+): Promise<{ data: T[]; error: any }> {
+  const allRows: T[] = [];
+  let from = 0;
+  while (true) {
+    const to = from + pageSize - 1;
+    const { data, error } = await buildQuery(from, to);
+    if (error) return { data: allRows, error };
+    if (!data || data.length === 0) break;
+    allRows.push(...data);
+    if (data.length < pageSize) break;
+    from += pageSize;
+  }
+  return { data: allRows, error: null };
+}
+
