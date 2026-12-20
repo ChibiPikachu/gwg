@@ -4954,7 +4954,31 @@ async function createServer() {
             }
           })
         );
+      }      if (pendingSteamAppIds.size > 0) {
+  // Resolve up to 12 missing Steam achievement schemas in parallel
+  await Promise.all(
+    Array.from(pendingSteamAppIds).slice(0, 12).map(async (appId) => {
+      try {
+        const count = await fetchSteamAchievementCount(appId);
+        if (count > 0) {
+          totalAchMap[appId] = count;
+          totalAchMap[`steam_${appId}`] = count;
+
+          // Update Supabase games table using integer columns only
+          const numericAppId = Number(String(appId).replace(/^steam_/, ''));
+          if (!Number.isNaN(numericAppId)) {
+            await supabase
+              .from('games')
+              .update({ total_achievements: count })
+              .or(`id.eq.${numericAppId},steam_appid.eq.${numericAppId}`);
+          }
+        }
+      } catch (e: any) {
+        console.warn(`[Admin] Failed to backfill achievements for app ${appId}:`, e?.message);
       }
+    })
+  );
+}
 
       const enriched = submissions.map((s: any) => {
         const uId = String(s.user_id || '');
