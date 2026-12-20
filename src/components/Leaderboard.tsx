@@ -770,7 +770,7 @@ export default function Leaderboard({ onViewProfile }: { onViewProfile?: (id: st
     setLoadingPrevious(false);
   }, [buildPreviousEventDataFromSnapshot]);
 
-  React.useEffect(() => {
+React.useEffect(() => {
     fetchUsers();
     fetchAdjustments();
 
@@ -792,7 +792,7 @@ export default function Leaderboard({ onViewProfile }: { onViewProfile?: (id: st
             if (pastEvts.length > 0) {
               const lastPast = pastEvts[pastEvts.length - 1];
               setSelectedPreviousEventId(lastPast.id);
-              fetchPreviousEventLeaderboard(lastPast.id, data);
+              // Removed fetchPreviousEventLeaderboard(lastPast.id, data);
             }
             setLoadingEvent(false);
             return;
@@ -820,7 +820,7 @@ export default function Leaderboard({ onViewProfile }: { onViewProfile?: (id: st
           if (pastEvts.length > 0) {
             const lastPast = pastEvts[pastEvts.length - 1];
             setSelectedPreviousEventId(lastPast.id);
-            fetchPreviousEventLeaderboard(lastPast.id, allEvts);
+            // Removed fetchPreviousEventLeaderboard(lastPast.id, allEvts);
           }
 
           setLoadingEvent(false);
